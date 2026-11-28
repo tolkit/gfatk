@@ -26,3 +26,8 @@ memmap2 = "0.9"
 [dev-dependencies]
 assert_cmd = "2.0.4"
 predicates = "3.0.2"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

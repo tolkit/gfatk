@@ -66,6 +66,16 @@ All notable changes to gfatk are listed here, newest first. Versions follow
 - `resolve` reads its GFA through the same index; its output is unchanged
   (byte for byte on the 54 graphs of the 0.7.0 comparison).
 
+- Release binaries are built with cargo-dist, each on a runner of its own
+  operating system. The macOS build had failed since 0.6.3: the
+  cross-compiler only targets macOS 10.10 and Rust now needs 10.12. There is
+  now an Apple Silicon (aarch64) macOS binary as well as the Intel one.
+- Release archives are named without the version
+  (`gfatk-<target>.tar.xz`, or `.zip` for Windows) and unpack into a folder
+  of that name, so `releases/latest/download/` links always fetch the newest.
+  The Linux binary is still a static musl build. A release now starts when
+  its tag is pushed; cargo-dist creates the GitHub release itself.
+
 ### Fixed
 
 - `stats` calls a subgraph circular when a closed walk runs through it,

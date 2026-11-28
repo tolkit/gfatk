@@ -14,14 +14,16 @@ A command line utility to explore, extract, and linearise plant mitochondrial as
 
 ## Install
 
-Grab from the releases (Mac & Linux only):
+Grab the latest release binary (each command leaves `gfatk` in the current directory):
 
 ```bash
-# for mac (Intel or Apple Silicon, via Rosetta 2)
-curl -L "https://github.com/tolkit/gfatk/releases/download/0.7.0/gfatk_0.7.0_x86_64-apple-darwin.zip" -o gfatk.zip && unzip gfatk.zip && chmod +x gfatk
+# for mac, Apple Silicon (on an Intel mac, use x86_64-apple-darwin in both places)
+curl -L "https://github.com/tolkit/gfatk/releases/latest/download/gfatk-aarch64-apple-darwin.tar.xz" | tar -xJf - --strip-components=1 gfatk-aarch64-apple-darwin/gfatk
 # and linux (musl, static binary)
-curl -L "https://github.com/tolkit/gfatk/releases/download/0.7.0/gfatk_0.7.0_x86_64-unknown-linux-musl.tar.zst" | tar --zstd -xf - && chmod +x gfatk
+curl -L "https://github.com/tolkit/gfatk/releases/latest/download/gfatk-x86_64-unknown-linux-musl.tar.xz" | tar -xJf - --strip-components=1 gfatk-x86_64-unknown-linux-musl/gfatk
 ```
+
+For Windows, download `gfatk-x86_64-pc-windows-msvc.zip` from the [releases page](https://github.com/tolkit/gfatk/releases).
 
 Or build from source.
 
