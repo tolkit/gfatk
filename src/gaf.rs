@@ -8,8 +8,8 @@
 //! it comes from real sequenced molecules rather than an assumption about
 //! coverage.
 
+use crate::gfa::Orientation;
 use anyhow::{bail, Context, Result};
-use gfa::gfa::Orientation;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};

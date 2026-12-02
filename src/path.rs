@@ -1,22 +1,11 @@
-use crate::gfa::gfa::GFAtk;
-use crate::load::{load_gfa, load_gfa_stdin};
-use crate::utils;
-
-use anyhow::{bail, ensure, Context, Result};
-use gfa::gfa::Orientation;
-use std::collections::HashMap;
-use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
-/// Which option is used on the CLI, either a string
-/// or a file path.
-pub enum CLIOpt {
-    /// From the command line.
-    String,
-    /// From a file.
-    File,
-}
+use crate::gfa::write::{path_steps, walk_steps, write_path_sequence};
+use crate::gfa::{fields, lines, show, Gfa, Orientation};
+use crate::load::gfa_input;
+use crate::utils::stdout_writer;
+use anyhow::{bail, ensure, Context, Result};
 
 /// A function to generate a path through a GFA file
 /// given an input path.
@@ -25,197 +14,145 @@ pub enum CLIOpt {
 /// the auto-generated paths of `gfatk linear`, so it is
 /// not included there.
 ///
+/// With `--all`, writes the sequence of every path (P line) and walk (W
+/// line, GFA 1.1) in the GFA, streamed one step at a time.
+///
 /// For example:
 /// ```bash
 /// gfatk path ./input.gfa "12+, 11+, 2-, 2+"
 /// ```
 pub fn path(matches: &clap::ArgMatches) -> Result<()> {
-    // read in path and parse gfa
-    let gfa_file = matches.get_one::<PathBuf>("GFA");
     let path_cli = matches.get_one::<String>("path_cli");
     let path_file = matches.get_one::<PathBuf>("path_file");
     let all_p_lines = matches.get_flag("all_paths");
 
-    let gfa: GFAtk = match gfa_file {
-        Some(f) => {
-            let ext = f.extension();
-            match ext {
-                Some(e) => {
-                    if e == "gfa" {
-                        GFAtk(load_gfa(f)?)
-                    } else {
-                        bail!("Input is not a GFA.")
-                    }
-                }
-                None => bail!("Could not read file."),
-            }
-        }
-        None => match utils::is_stdin() {
-            true => GFAtk(load_gfa_stdin(std::io::stdin().lock())?),
-            false => bail!("No input from STDIN. Run `gfatk path -h` for help."),
-        },
-    };
-
-    if all_p_lines {
-        let paths = gfa.get_path_lines()?;
-        for (id, path) in paths {
-            let (parsed_path, link_map) = parse_path(&path, CLIOpt::String, &gfa)?;
-            gfa.from_path_cli(parsed_path, link_map, "path_all", Some(id))?;
-        }
-    } else {
+    if !all_p_lines {
         // we need some path specified
         if path_cli.is_none() && path_file.is_none() {
             bail!(
-            "Please specify either a path as a positional argument string, or as a file `--path`."
-        )
+                "Please specify either a path as a positional argument string, or as a file `--path`."
+            )
         }
         // but not both!
         if path_cli.is_some() && path_file.is_some() {
             bail!("Specify either <path>, or `--path`, not both.")
         }
-
-        let (path, link_map) = match path_cli {
-            Some(p) => parse_path(p, CLIOpt::String, &gfa),
-            None => match path_file {
-                Some(f) => match f.to_str() {
-                    Some(string) => parse_path(string, CLIOpt::File, &gfa),
-                    None => bail!("Could not convert 'path' file path to string."),
-                },
-                None => bail!("Should never reach here."),
-            },
-        }?;
-
-        gfa.from_path_cli(path, link_map, "path", None)?;
     }
 
+    let input = gfa_input(matches.get_one::<PathBuf>("GFA"), "path")?;
+    let gfa = Gfa::index(&input)?;
+    let lookup = gfa.link_lookup()?;
+    let mut out = stdout_writer();
+    if all_p_lines {
+        for line in lines(gfa.bytes()) {
+            let context = || format!("Line {}", line.number);
+            match line.bytes {
+                [b'P', b'\t', ..] => {
+                    let mut f = fields(line.bytes).skip(1);
+                    let name = f.next().with_context(|| {
+                        format!("Line {}: a P line without its name", line.number)
+                    })?;
+                    let list = f.next().with_context(|| {
+                        format!("Line {}: a P line without its segment list", line.number)
+                    })?;
+                    out.write_all(b">")?;
+                    out.write_all(name)?;
+                    out.write_all(b"\n")?;
+                    let steps = path_steps(list)
+                        .map(|step| step.and_then(|(name, o)| Ok((gfa.id_or_err(name)?, o))));
+                    write_path_sequence(&gfa, &lookup, steps, &mut out).with_context(context)?;
+                }
+                [b'W', b'\t', ..] => {
+                    let f: Vec<&[u8]> = fields(line.bytes).skip(1).take(6).collect();
+                    let [sample, hap, seq_id, start, end, walk] = f[..] else {
+                        bail!("Line {}: a W line with fewer than 7 fields", line.number);
+                    };
+                    writeln!(
+                        out,
+                        ">{}#{}#{}:{}-{}",
+                        show(sample),
+                        show(hap),
+                        show(seq_id),
+                        show(start),
+                        show(end)
+                    )?;
+                    let steps = walk_steps(walk)
+                        .map(|step| step.and_then(|(name, o)| Ok((gfa.id_or_err(name)?, o))));
+                    write_path_sequence(&gfa, &lookup, steps, &mut out).with_context(context)?;
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let path_string = match (path_cli, path_file) {
+            (Some(p), _) => p.clone(),
+            (None, Some(f)) => {
+                let mut first_line = String::new();
+                BufReader::new(
+                    std::fs::File::open(f)
+                        .with_context(|| format!("Could not open {}", f.display()))?,
+                )
+                .read_line(&mut first_line)?;
+                first_line
+            }
+            (None, None) => unreachable!("checked above"),
+        };
+        let steps = parse_path_string(&path_string)?;
+        let header = steps
+            .iter()
+            .map(|(name, o)| format!("{name}{o}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let resolved = steps
+            .iter()
+            .map(|(name, o)| Ok((gfa.id_or_err(name.as_bytes())?, *o)));
+        writeln!(out, ">{header}")?;
+        write_path_sequence(&gfa, &lookup, resolved, &mut out)?;
+    }
+    out.flush()?;
     Ok(())
 }
 
-/// Parse either a string, or a file, containing
-/// the path.
-pub fn parse_path(
-    path: &str,
-    is_cli: CLIOpt,
-    gfa: &GFAtk,
-) -> Result<(GFAPath, HashMap<String, usize>)> {
-    match is_cli {
-        CLIOpt::String => parse_path_string(path, gfa),
-        CLIOpt::File => {
-            let mut first_line = String::new();
-
-            let file = fs::File::open(path)?;
-            let mut buffer = BufReader::new(file);
-
-            buffer.read_line(&mut first_line)?;
-
-            parse_path_string(&first_line, gfa)
-        }
-    }
+/// Parses a path string, `1+, 2-, 3+`, into its steps.
+pub fn parse_path_string(path_string: &str) -> Result<Vec<(String, Orientation)>> {
+    path_string
+        .split(',')
+        .map(|token| {
+            let mut token = token.trim().to_owned();
+            let orientation = token
+                .pop()
+                .context("Each path element should contain a character.")?;
+            ensure!(
+                orientation == '-' || orientation == '+',
+                "The last char in the split_path token was {}, not \'+\' or \'-\'. Check path is specified correctly.",
+                orientation
+            );
+            let o = if orientation == '+' {
+                Orientation::Forward
+            } else {
+                Orientation::Backward
+            };
+            Ok((token, o))
+        })
+        .collect()
 }
 
-/// A GFA path element. Of the form `<segment ID><+/->`
-#[derive(Debug, Clone)]
-pub struct GFAPathElement {
-    /// The ID of the GFA path element.
-    /// It must match that of the segments in the GFA.
-    pub segment_id: Vec<u8>,
-    /// The orientation of the segment.
-    pub orientation: Orientation,
-    /// The index of the struct.
-    pub index: usize,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[derive(Debug, Clone)]
-/// A series of GFA path elements.
-pub struct GFAPath {
-    pub inner: Vec<GFAPathElement>,
-}
-
-impl GFAPath {
-    /// Constructor for [`GFAPath`].
-    fn new() -> Self {
-        Self { inner: vec![] }
-    }
-    /// Push an element to the end of the [`GFAPath`] buffer.
-    fn push(&mut self, other: GFAPathElement) {
-        self.inner.push(other);
-    }
-    /// Convert to a string for inclusion in the fasta header.
-    pub fn to_fasta_header(&self) -> String {
-        let mut output = String::new();
-
-        for el in &self.inner {
-            let el_d = std::str::from_utf8(&el.segment_id).unwrap();
-            output += &format!("{}{},", el_d, el.orientation);
-        }
-        output.pop();
-        output
-    }
-}
-
-/// Parses a path string to a [`GFAPath`] object.
-fn parse_path_string(path_string: &str, gfa: &GFAtk) -> Result<(GFAPath, HashMap<String, usize>)> {
-    let gfa = &gfa.0;
-    // make a map of the links
-    let mut link_map = HashMap::new();
-    for link in &gfa.links {
-        let from_d = std::str::from_utf8(&link.from_segment)?;
-        let to_d = std::str::from_utf8(&link.to_segment)?;
-        let path_pair = format!("{}{}|{}{}", from_d, link.from_orient, to_d, link.to_orient);
-        let cigar = utils::parse_cigar(&link.overlap)?;
-
-        // the same link walked on the other strand: `L a + b -` is also
-        // b+ -> a-. A link written both ways keeps its own entry.
-        let flip = |o: Orientation| match o {
-            Orientation::Forward => Orientation::Backward,
-            Orientation::Backward => Orientation::Forward,
-        };
-        let rc_pair = format!(
-            "{}{}|{}{}",
-            to_d,
-            flip(link.to_orient),
-            from_d,
-            flip(link.from_orient)
+    #[test]
+    fn test_parse_path_string() {
+        let steps = parse_path_string("12+, 11+,2-\n").unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                ("12".to_string(), Orientation::Forward),
+                ("11".to_string(), Orientation::Forward),
+                ("2".to_string(), Orientation::Backward)
+            ]
         );
-        link_map.entry(rc_pair).or_insert(cigar);
-        link_map.insert(path_pair, cigar);
+        assert!(parse_path_string("12+,11").is_err());
+        assert!(parse_path_string("").is_err());
     }
-
-    // path_string consists of e.g.:
-    // 1+, 2-, 3+, 4-, ...
-    // split
-    let mut split_path: Vec<&str> = path_string.split(',').collect();
-    // trim whitespace
-    for token in split_path.iter_mut() {
-        *token = token.trim();
-    }
-    // now allocate to GFAPath
-    let mut gfa_path = GFAPath::new();
-
-    for (index, token) in split_path.into_iter().enumerate() {
-        let mut token_string = token.to_owned();
-        let orientation = token_string
-            .pop()
-            .context("Each path element should contain a character.")?;
-
-        ensure!(
-            orientation == '-' || orientation == '+',
-            "The last char in the split_path token was {}, not \'+\' or \'-\'. Check path is specified correctly.",
-            orientation
-        );
-
-        let o_enum = match orientation {
-            '+' => Orientation::Forward,
-            '-' => Orientation::Backward,
-            _ => bail!("Orientation can only be the chars \'+\' or \'-\'."),
-        };
-
-        gfa_path.push(GFAPathElement {
-            segment_id: token_string.into_bytes(),
-            orientation: o_enum,
-            index,
-        });
-    }
-
-    Ok((gfa_path, link_map))
 }

@@ -1,20 +1,21 @@
+use std::io::Write;
 use std::path::PathBuf;
 
-use crate::gfa::gfa::GFAtk;
-use crate::load::{load_gfa, load_gfa_stdin};
-use crate::utils;
-use anyhow::{bail, Context, Result};
-use petgraph::graph::NodeIndex;
+use crate::gfa::graph::neighbourhood;
+use crate::gfa::write::write_subgraph;
+use crate::gfa::Gfa;
+use crate::load::gfa_input;
+use crate::utils::stdout_writer;
+use anyhow::{Context, Result};
 
-/// Supply a sequence/segment ID from the GFA, and extract the GFA with all nodes connected to the input node.
+/// Supply segment IDs from the GFA, and extract the GFA of every segment
+/// within `--iterations` links of them (links followed either way round).
 ///
 /// For example:
 /// ```bash
 /// gfatk extract in.gfa -s 1 > out.gfa
 /// ```
 pub fn extract(matches: &clap::ArgMatches) -> Result<()> {
-    // read in path and parse gfa
-    let gfa_file = matches.get_one::<PathBuf>("GFA");
     let sequence_ids = matches
         .get_many::<String>("sequence-ids")
         .expect("errored by clap")
@@ -23,45 +24,29 @@ pub fn extract(matches: &clap::ArgMatches) -> Result<()> {
         .get_one::<i32>("iterations")
         .expect("defaulted by clap");
 
-    let gfa: GFAtk = match gfa_file {
-        Some(f) => {
-            let ext = f.extension();
-            match ext {
-                Some(e) => {
-                    if e == "gfa" {
-                        GFAtk(load_gfa(f)?)
-                    } else {
-                        bail!("Input is not a GFA.")
-                    }
-                }
-                None => bail!("Could not read file."),
-            }
-        }
-        None => match utils::is_stdin() {
-            true => GFAtk(load_gfa_stdin(std::io::stdin().lock())?),
-            false => bail!("No input from STDIN. Run `gfatk extract -h` for help."),
-        },
-    };
+    let input = gfa_input(matches.get_one::<PathBuf>("GFA"), "extract")?;
+    let gfa = Gfa::index(&input)?;
 
-    let (graph_indices, gfa_graph) = gfa.into_ungraph()?;
-
-    // get the node index of the target sequence ID.
-    let target_indices = sequence_ids
+    let seeds = sequence_ids
         .iter()
-        .map(|e| graph_indices.seg_id_to_node_index(e.as_bytes().to_vec()))
-        .collect::<Result<Vec<NodeIndex>>>();
+        .map(|e| gfa.id_or_err(e.as_bytes()))
+        .collect::<Result<Vec<u32>>>()
+        .context("One of your input segment ID's does not exist in the graph.")?;
 
-    let target_indices =
-        target_indices.context("One of your input segment ID's does not exist in the graph.")?;
+    eprintln!(
+        "[+]\tRecursively searching around nodes {} at depth {}",
+        sequence_ids
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        iterations
+    );
+    let keep = neighbourhood(gfa.segment_count(), gfa.links(), &seeds, iterations)?;
 
-    let sequences_to_keep = gfa_graph.recursive_search(
-        sequence_ids.iter().map(|e| e.as_bytes().to_vec()).collect(),
-        iterations,
-        target_indices,
-        graph_indices,
-    )?;
-
-    gfa.print_extract(sequences_to_keep);
-
+    let mut out = stdout_writer();
+    let dropped = write_subgraph(&gfa, &keep, &mut out)?;
+    out.flush()?;
+    dropped.report();
     Ok(())
 }

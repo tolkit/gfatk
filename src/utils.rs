@@ -1,9 +1,25 @@
 use anyhow::{bail, Context, Result};
-use atty::Stream;
-use gfa::optfields::{OptField, OptFieldVal::*};
-use petgraph::graph::NodeIndex;
-use std::collections::HashMap;
-use std::fmt;
+use std::io::{BufWriter, IsTerminal, StdoutLock, Write};
+
+/// A large buffer in front of STDOUT. Remember to flush it.
+pub fn stdout_writer() -> BufWriter<StdoutLock<'static>> {
+    BufWriter::with_capacity(1 << 20, std::io::stdout().lock())
+}
+
+/// Write a number in decimal, without the formatting machinery.
+pub fn write_decimal(out: &mut impl Write, mut value: u64) -> std::io::Result<()> {
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.write_all(&digits[start..])
+}
 
 /// Format a sequence length (`usize`) to kilobases.
 pub fn format_usize_to_kb(num: usize) -> String {
@@ -13,229 +29,95 @@ pub fn format_usize_to_kb(num: usize) -> String {
 
 /// Check if there is anything coming from STDIN.
 pub fn is_stdin() -> bool {
-    !atty::is(Stream::Stdin)
-}
-
-/// Get the coverage associated with an edge (`ec` tag in the GFA).
-pub fn get_edge_coverage(options: &[OptField]) -> Result<Option<i64>> {
-    if let Some(op) = options.iter().next() {
-        match op.tag {
-            // ec
-            [101, 99] => match op.value {
-                Int(i) => return Ok(Some(i)),
-                _ => bail!("Could not find integer ec:i:<i64> tag."),
-            },
-            // EC
-            [69, 67] => match op.value {
-                Int(i) => return Ok(Some(i)),
-                _ => bail!("Could not find integer EC:i:<i64> tag."),
-            },
-            _ => return Ok(None),
-        };
-    }
-    Ok(None)
-}
-
-/// Format a GFA option field into a string.
-pub fn get_option_string(options: Vec<OptField>) -> Result<String> {
-    let mut tag_val = String::new();
-    for op in options {
-        let tag = std::str::from_utf8(&op.tag)
-            .with_context(|| format!("Malformed UTF8: {:?}", op.tag))?;
-        let value = match op.value {
-            Float(f) => format!(":f:{:.3}", f),
-            A(a) => format!(":A:{}", a),
-            Int(i) => format!(":i:{}", i),
-            Z(z) => format!(
-                ":Z:{}",
-                std::str::from_utf8(&z).with_context(|| format!("Malformed UTF8: {:?}", z))?
-            ),
-            // J(j) => ???,
-            // a hexadecimal array
-            H(h) => format!(":H:{}", h.iter().map(|x| x.to_string()).collect::<String>()),
-            // B is a general array
-            // is it capital B?
-            BInt(bi) => format!(
-                ":B:{}",
-                bi.iter().map(|x| x.to_string()).collect::<String>()
-            ),
-            BFloat(bf) => format!(
-                ":B:{}",
-                bf.iter().map(|x| format!("{:.3}", x)).collect::<String>()
-            ),
-            _ => "".to_string(),
-        };
-        tag_val += &format!("{}{}\t", tag, value);
-    }
-    // should always end in \t ^
-    let tag_val_op_un = tag_val
-        .strip_suffix('\t')
-        .context("Could not strip a tab from the suffix of the tag.")?;
-    Ok(tag_val_op_un.to_string())
+    !std::io::stdin().is_terminal()
 }
 
 /// Parse a CIGAR string slice into an overlap length.
 pub fn parse_cigar(cigar: &[u8]) -> Result<usize> {
     // check it ends with an M
-    if !cigar.ends_with(&[77]) {
+    if !cigar.ends_with(b"M") {
         bail!(
             "CIGAR string did not end with M: {}",
             std::str::from_utf8(cigar).with_context(|| format!("Malformed UTF8: {:?}", cigar))?
         );
     }
-    let stripped = cigar.strip_suffix(&[77]);
-    match stripped {
-        Some(s) => {
-            let string_rep =
-                std::str::from_utf8(s).with_context(|| format!("Malformed UTF8: {:?}", s))?;
-            Ok(string_rep
-                .parse::<usize>()
-                .with_context(|| format!("{} could not be parsed to <usize>", string_rep))?)
-        }
-        None => bail!("Could not strip suffix (M) of the CIGAR string."),
-    }
+    let digits = &cigar[..cigar.len() - 1];
+    let string_rep =
+        std::str::from_utf8(digits).with_context(|| format!("Malformed UTF8: {:?}", digits))?;
+    string_rep
+        .parse::<usize>()
+        .with_context(|| format!("{} could not be parsed to <usize>", string_rep))
 }
+
+/// Each base's complement: A/C/G/T and N either case, anything else to N.
+const COMPLEMENT: [u8; 256] = {
+    let mut table = [b'N'; 256];
+    let pairs = [
+        (b'A', b'T'),
+        (b'C', b'G'),
+        (b'G', b'C'),
+        (b'T', b'A'),
+        (b'N', b'N'),
+        (b'a', b't'),
+        (b'c', b'g'),
+        (b'g', b'c'),
+        (b't', b'a'),
+        (b'n', b'n'),
+    ];
+    let mut i = 0;
+    while i < pairs.len() {
+        table[pairs[i].0 as usize] = pairs[i].1;
+        i += 1;
+    }
+    table
+};
 
 /// Reverse complement a string slice.
 pub fn reverse_complement(dna: &[u8]) -> Vec<u8> {
-    let dna_vec = dna.to_vec();
-    let mut revcomp = Vec::new();
-
-    for base in dna_vec.iter() {
-        revcomp.push(switch_base(*base))
-    }
-    revcomp.as_mut_slice().reverse();
-    revcomp
+    dna.iter().rev().map(|&b| COMPLEMENT[b as usize]).collect()
 }
 
-/// Used in `reverse_complement` to switch to a complementary base.
-fn switch_base(c: u8) -> u8 {
-    match c {
-        b'A' => b'T',
-        b'a' => b't',
-        b'C' => b'G',
-        b'c' => b'g',
-        b'T' => b'A',
-        b't' => b'a',
-        b'G' => b'C',
-        b'g' => b'c',
-        b'N' => b'N',
-        b'n' => b'n',
-        _ => b'N',
+/// Write the reverse complement of `dna` in chunks, without holding it all.
+pub fn write_reverse_complement(dna: &[u8], out: &mut impl Write) -> std::io::Result<()> {
+    let mut chunk = [0u8; 1 << 16];
+    for piece in dna.rchunks(chunk.len()) {
+        let n = piece.len();
+        for (slot, &b) in chunk[..n].iter_mut().zip(piece.iter().rev()) {
+            *slot = COMPLEMENT[b as usize];
+        }
+        out.write_all(&chunk[..n])?;
     }
+    Ok(())
 }
 
-// pinched from past Max
-// https://github.com/tolkit/fasta_windows/blob/master/src/seq_statsu8.rs
-
-/// Collect nucleotide counts into a `HashMap`.
-fn nucleotide_counts(dna: &[u8]) -> HashMap<&u8, i32> {
-    let mut map = HashMap::new();
-    for nucleotide in dna {
-        let count = map.entry(nucleotide).or_insert(0);
-        *count += 1;
+/// 1 for G/C, 2 for A/T (either case), 0 otherwise.
+const BASE_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let gc = b"GCgc";
+    let at = b"ATat";
+    let mut i = 0;
+    while i < 4 {
+        table[gc[i] as usize] = 1;
+        table[at[i] as usize] = 2;
+        i += 1;
     }
-    map
+    table
+};
+
+/// The G+C and A+C+G+T counts of a sequence, either case.
+pub fn gc_counts(dna: &[u8]) -> (u64, u64) {
+    let mut counts = [0u64; 3];
+    for &b in dna {
+        counts[BASE_CLASS[b as usize] as usize] += 1;
+    }
+    (counts[1], counts[1] + counts[2])
 }
 
-/// Calculate the GC content of a string slice.
+/// Calculate the GC content of a string slice: G+C over A+C+G+T (NaN if
+/// there are none).
 pub fn gc_content(dna: &[u8]) -> f32 {
-    // G/C/A/T counts
-    // upper + lower
-    let counts = nucleotide_counts(dna);
-    let g_counts = counts.get(&71).unwrap_or(&0) + counts.get(&103).unwrap_or(&0);
-    let c_counts = counts.get(&67).unwrap_or(&0) + counts.get(&99).unwrap_or(&0);
-    let a_counts = counts.get(&65).unwrap_or(&0) + counts.get(&97).unwrap_or(&0);
-    let t_counts = counts.get(&84).unwrap_or(&0) + counts.get(&116).unwrap_or(&0);
-
-    (g_counts + c_counts) as f32 / (g_counts + c_counts + a_counts + t_counts) as f32
-}
-
-// convert Node Index to segment ID and vice versa.
-// Backed by a pair of hashmaps for O(1) lookups in both directions -- this
-// used to be a linear scan over a Vec, which was fine for small mitochondrial
-// graphs but became a real bottleneck on much larger inputs (see issue #16).
-
-/// A pair consisting of a node index and a segment ID.
-#[derive(Clone, Debug)]
-pub struct GFAGraphPair {
-    /// The node index (petgraph's `NodeIndex`).
-    pub node_index: NodeIndex,
-    /// The segment ID.
-    pub seg_id: Vec<u8>,
-}
-
-/// A bidirectional lookup between `NodeIndex` and segment ID.
-#[derive(Clone, Debug, Default)]
-pub struct GFAGraphLookups {
-    by_node_index: HashMap<NodeIndex, Vec<u8>>,
-    by_seg_id: HashMap<Vec<u8>, NodeIndex>,
-}
-
-impl GFAGraphLookups {
-    /// Create a new GFAGraphLookups
-    pub fn new() -> Self {
-        Self {
-            by_node_index: HashMap::new(),
-            by_seg_id: HashMap::new(),
-        }
-    }
-    /// Build a `GFAGraphLookups` from a collection of pairs.
-    pub fn from_pairs(pairs: Vec<GFAGraphPair>) -> Self {
-        let mut lookups = Self::new();
-        for pair in pairs {
-            lookups.push(pair);
-        }
-        lookups
-    }
-    /// Push a new `GFAGraphPair` in.
-    pub fn push(&mut self, other: GFAGraphPair) {
-        self.by_seg_id
-            .insert(other.seg_id.clone(), other.node_index);
-        self.by_node_index.insert(other.node_index, other.seg_id);
-    }
-
-    /// Return segment ID from a node index.
-    pub fn node_index_to_seg_id(&self, node_index: NodeIndex) -> Result<Vec<u8>> {
-        self.by_node_index
-            .get(&node_index)
-            .cloned()
-            .with_context(|| {
-                format!(
-                    "Node index {:?} could not be converted to segment ID",
-                    node_index
-                )
-            })
-    }
-    /// Return a node index from a segment ID.
-    pub fn seg_id_to_node_index(&self, seg_id: Vec<u8>) -> Result<NodeIndex> {
-        self.by_seg_id.get(&seg_id).copied().with_context(|| {
-            format!(
-                "Segment ID {:?} could not be converted to NodeIndex",
-                seg_id
-            )
-        })
-    }
-}
-
-impl fmt::Display for GFAGraphLookups {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let mut output = String::new();
-        output += "\n\tSegment ID's:\n\t";
-
-        let mut seg_ids: String = self
-            .by_seg_id
-            .keys()
-            .map(|seg_id| format!("{}, ", std::str::from_utf8(seg_id).unwrap()))
-            .collect();
-        if seg_ids.len() >= 2 {
-            seg_ids.drain(seg_ids.len() - 2..);
-        }
-
-        output += &seg_ids;
-
-        writeln!(f, "{}", output)
-    }
+    let (gc, acgt) = gc_counts(dna);
+    gc as f32 / acgt as f32
 }
 
 #[cfg(test)]
@@ -244,36 +126,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_node_seg_id_indexes() {
-        let mut gl = GFAGraphLookups::new();
-        // just add two pairs
-        gl.push(GFAGraphPair {
-            node_index: NodeIndex::new(1),
-            seg_id: "12".as_bytes().to_vec(),
-        });
-
-        gl.push(GFAGraphPair {
-            node_index: NodeIndex::new(2),
-            seg_id: "10".as_bytes().to_vec(),
-        });
-
-        assert_eq!(
-            "12".as_bytes().to_vec(),
-            gl.node_index_to_seg_id(NodeIndex::new(1)).unwrap()
-        );
-        assert_eq!(
-            NodeIndex::new(2),
-            gl.seg_id_to_node_index("10".as_bytes().to_vec()).unwrap()
-        );
-    }
-
-    #[test]
     fn test_gc_content() {
         let dna_bytes = vec![b'A', b'G', b'G', b'T', b'T', b'C'];
 
         let gc = gc_content(&dna_bytes);
 
         assert_eq!(gc, 0.5);
+        assert!(gc_content(b"NNN").is_nan());
     }
 
     #[test]
@@ -286,5 +145,23 @@ mod tests {
 
         assert!(parsed_cigar);
         assert!(parsed_cigar2);
+    }
+
+    #[test]
+    fn test_write_decimal() {
+        for v in [0u64, 7, 10, 4294967295, u64::MAX] {
+            let mut out = Vec::new();
+            write_decimal(&mut out, v).unwrap();
+            assert_eq!(out, v.to_string().into_bytes());
+        }
+    }
+
+    #[test]
+    fn test_reverse_complement() {
+        assert_eq!(reverse_complement(b"AACGTnx"), b"NnACGTT".to_vec());
+        let long: Vec<u8> = (0..200_000).map(|i| b"ACGTTG"[i % 6]).collect();
+        let mut out = Vec::new();
+        write_reverse_complement(&long, &mut out).unwrap();
+        assert_eq!(out, reverse_complement(&long));
     }
 }

@@ -1,31 +1,12 @@
+use std::io::Write;
 use std::path::PathBuf;
 
-use crate::load::load_gfa;
-use crate::utils::{self, GFAGraphLookups};
-use crate::{gfa::gfa::GFAtk, gfa::graph::segments_subgraph, load::load_gfa_stdin};
+use crate::gfa::graph::{components, on_or_after_cycle};
+use crate::gfa::write::write_subgraph;
+use crate::gfa::{tags, Gfa, Orientation};
+use crate::load::gfa_input;
+use crate::utils::{gc_content, stdout_writer};
 use anyhow::{bail, Result};
-use gfa::gfa::Orientation;
-use petgraph::algo::is_cyclic_directed;
-use petgraph::visit::EdgeRef;
-
-#[derive(Clone, Copy)]
-enum NodeEnd {
-    Left,
-    Right,
-}
-
-#[inline]
-fn end_from_orient(node_is_source: bool, o: Orientation) -> NodeEnd {
-    match (node_is_source, o) {
-        // GFA convention:
-        // source + => Right, source - => Left
-        // target + => Left,  target - => Right
-        (true, Orientation::Forward) => NodeEnd::Right,
-        (true, Orientation::Backward) => NodeEnd::Left,
-        (false, Orientation::Forward) => NodeEnd::Left,
-        (false, Orientation::Backward) => NodeEnd::Right,
-    }
-}
 
 /// Enumeration of the genomes we are interested in.
 #[derive(PartialEq, Clone, Copy)]
@@ -38,44 +19,146 @@ pub enum GenomeType {
     None,
 }
 
-/// The statistics associated with a subgraph in a GFA.
+/// The statistics of a subgraph (weakly connected component) of a GFA.
 #[derive(Clone, Debug)]
 pub struct Stat {
-    /// Arbitrary index of the subgraph(s).
+    /// Index of the subgraph, numbered in order of each one's first segment.
     pub index: usize,
-    /// The average GC% across a subgraph.
+    /// The mean of the segments' GC fractions (unweighted by length).
     pub gc: f32,
     /// The node count of the graph.
     pub node_count: usize,
     /// The edge count of the graph.
     pub edge_count: usize,
-    /// The segments of the (sub)graph.
-    pub graph_indices_subgraph: GFAGraphLookups,
-    /// The average coverage across a subgraph.
+    /// The mean of the segments' `ll` and `SC` coverage tags.
     pub cov: f32,
-    /// Names of the segments.
-    pub segments: Vec<Vec<u8>>,
+    /// Where the subgraph's segments are in [`Stats::segments`].
+    pub segments: std::ops::Range<usize>,
     /// Total sequence length of all the segments.
     pub total_sequence_length: usize,
-    /// Whether the subgraph is circular
-    /// (only applies to mitochondrial genomes).
+    /// Total overlap of all the links.
+    pub total_overlap_length: usize,
+    /// Whether a cycle of links, followed as written, runs through it.
     pub is_circular: bool,
-    /// Number of nodes with exactly one unique neighbor (dead-ends).
+    /// Segments with links at one end only.
     pub dead_end_count: usize,
 }
 
-/// A vector of `Stat`.
-pub struct Stats(pub Vec<Stat>);
+/// The statistics of every subgraph of a GFA.
+pub struct Stats {
+    /// One per subgraph.
+    pub stats: Vec<Stat>,
+    /// Every subgraph's segments, in file order within each.
+    pub segments: Vec<u32>,
+}
+
+const LEFT: u8 = 1;
+const RIGHT: u8 = 2;
 
 impl Stats {
-    /// Add a new `Stat` to `Stats`.
-    pub fn push(&mut self, stat: Stat) {
-        let stats = &mut self.0;
-        stats.push(stat);
+    /// Compute the statistics of each weakly connected component of `gfa`.
+    pub fn new(gfa: &Gfa) -> Result<Self> {
+        let n = gfa.segment_count();
+        let links = gfa.links();
+        let comps = components(n, links);
+        let (offsets, segments) = comps.members();
+        let cyclic = on_or_after_cycle(n, links)?;
+
+        // which ends of each segment have links: GFA convention is that a
+        // link leaves `from+` by its right end and `from-` by its left,
+        // and enters `to+` by its left end and `to-` by its right
+        let mut ends = vec![0u8; n];
+        let mut edges = vec![0usize; comps.count()];
+        let mut overlap = vec![0usize; comps.count()];
+        for l in links {
+            ends[l.from() as usize] |= match l.from_orient() {
+                Orientation::Forward => RIGHT,
+                Orientation::Backward => LEFT,
+            };
+            ends[l.to() as usize] |= match l.to_orient() {
+                Orientation::Forward => LEFT,
+                Orientation::Backward => RIGHT,
+            };
+            let c = comps.of(l.from()) as usize;
+            edges[c] += 1;
+            overlap[c] += gfa.overlap_of(l)?;
+        }
+
+        let mut stats = Vec::with_capacity(comps.count());
+        for c in 0..comps.count() {
+            let range = offsets[c] as usize..offsets[c + 1] as usize;
+            let (mut gc_sum, mut cov_sum, mut cov_n) = (0f32, 0f32, 0usize);
+            let (mut length, mut dead_ends, mut circular) = (0usize, 0usize, false);
+            for &v in &segments[range.clone()] {
+                gc_sum += gc_content(gfa.seq(v));
+                length += gfa.seq_len(v);
+                for tag in tags(gfa.segment_tags(v)) {
+                    if &tag.name == b"ll" || &tag.name == b"SC" {
+                        cov_sum += tag.as_f32()?;
+                        cov_n += 1;
+                    }
+                }
+                circular |= cyclic[v as usize];
+                dead_ends += usize::from(ends[v as usize] == LEFT || ends[v as usize] == RIGHT);
+            }
+            stats.push(Stat {
+                index: c,
+                gc: gc_sum / range.len() as f32,
+                node_count: range.len(),
+                edge_count: edges[c],
+                cov: cov_sum / cov_n as f32,
+                segments: range,
+                total_sequence_length: length,
+                total_overlap_length: overlap[c],
+                is_circular: circular,
+                dead_end_count: dead_ends,
+            });
+        }
+        Ok(Stats { stats, segments })
     }
 
-    /// Print tabular form of [`Stats`] to STDOUT.
-    pub fn print_tabular(&self) {
+    fn names<'g>(&'g self, gfa: &'g Gfa, stat: &Stat) -> impl Iterator<Item = &'g [u8]> + 'g {
+        self.segments[stat.segments.clone()]
+            .iter()
+            .map(move |&v| gfa.name(v))
+    }
+
+    /// Print the human-readable form, which poa (for one) parses.
+    pub fn print(&self, gfa: &Gfa, out: &mut impl Write) -> Result<()> {
+        for s in &self.stats {
+            writeln!(out, "Subgraph {}:", s.index + 1)?;
+            writeln!(out, "\tNumber of nodes/segments: {}", s.node_count)?;
+            writeln!(out, "\tNumber of edges/links: {}", s.edge_count)?;
+            writeln!(out, "\tCircular: {}", s.is_circular)?;
+            writeln!(out, "\tDead-end nodes: {}", s.dead_end_count)?;
+            write!(out, "\n\tSegment ID's:\n\t")?;
+            for (i, name) in self.names(gfa, s).enumerate() {
+                if i > 0 {
+                    out.write_all(b", ")?;
+                }
+                out.write_all(name)?;
+            }
+            write!(out, "\n\n")?;
+            writeln!(out, "\tTotal sequence length:\t{}", s.total_sequence_length)?;
+            writeln!(
+                out,
+                "\tTotal sequence overlap length:\t{}",
+                s.total_overlap_length
+            )?;
+            writeln!(
+                out,
+                "\tSequence length minus overlaps:\t{}",
+                s.total_sequence_length as i64 - s.total_overlap_length as i64
+            )?;
+            writeln!(out, "\tGC content of total sequence:\t{}", s.gc)?;
+            writeln!(out, "\tAverage coverage of total segments:\t{}", s.cov)?;
+        }
+        writeln!(out, "Total number of subgraphs: {}", self.stats.len())?;
+        Ok(())
+    }
+
+    /// Print tabular form of [`Stats`].
+    pub fn print_tabular(&self, gfa: &Gfa, out: &mut impl Write) -> Result<()> {
         let headers = [
             "subgraph_index",
             "gc",
@@ -87,317 +170,149 @@ impl Stats {
             "is_circular",
             "dead_end_count",
         ];
-        // print headers
-        println!("{}", headers.join("\t"));
-        // fill the rows
-        for Stat {
-            index,
-            gc,
-            node_count,
-            edge_count,
-            graph_indices_subgraph: _,
-            cov,
-            segments,
-            total_sequence_length,
-            is_circular,
-            dead_end_count,
-        } in &self.0
-        {
-            let segment_string = segments
-                .iter()
-                .map(|s| String::from_utf8_lossy(s).to_string())
-                .collect::<Vec<String>>()
-                .join(",");
-
-            println!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                index,
-                gc,
-                node_count,
-                edge_count,
-                cov,
-                segment_string,
-                total_sequence_length,
-                is_circular,
-                dead_end_count,
-            );
+        writeln!(out, "{}", headers.join("\t"))?;
+        for s in &self.stats {
+            write!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t",
+                s.index, s.gc, s.node_count, s.edge_count, s.cov
+            )?;
+            for (i, name) in self.names(gfa, s).enumerate() {
+                if i > 0 {
+                    out.write_all(b",")?;
+                }
+                out.write_all(name)?;
+            }
+            writeln!(
+                out,
+                "\t{}\t{}\t{}",
+                s.total_sequence_length, s.is_circular, s.dead_end_count
+            )?;
         }
+        Ok(())
     }
 
-    /// Extract the putative mitochondrial/chloroplast genome from a GFA
-    /// file.
-    ///
-    /// The upper and lower limits of genome size and GC content are supplied through the
-    /// CLI. As the defaults will be different, the same function is accessed entry points
-    /// in the CLI.
+    /// Which segments belong to the putative mitochondrial/chloroplast
+    /// genome: every subgraph whose GC and total length fall within the
+    /// bounds (the upper length bound is raised by 20 kb, as segments
+    /// overlap).
     pub fn extract_organelle(
-        &mut self,
+        &self,
+        n_segments: usize,
         size_lower: usize,
         mut size_upper: usize,
         gc_lower: f32,
         gc_upper: f32,
-    ) -> Result<Vec<Vec<u8>>> {
-        // just going to hard code these for the moment
-        // these values are taken from GoaT
-        // these values are within 2 stddevs of the mean,
-        // so most chloroplasts should pop out
-
+    ) -> Result<Vec<bool>> {
         // adjust because of overlaps between segments
         // kind of arbitrary...
         let seq_len_adj = 20000;
         size_upper += seq_len_adj;
 
-        let stat_vec = &mut self.0;
-        let stat_vec_len = stat_vec.len();
-        // filter this vector to have stats in line with the span/gc
-
-        if stat_vec_len > 0 {
-            // apply the filter
-            let stat_vec: Vec<&Stat> = stat_vec
-                .iter()
-                .filter(
-                    |Stat {
-                         index: _,
-                         gc,
-                         cov: _,
-                         segments: _,
-                         total_sequence_length,
-                         is_circular: _,
-                         node_count: _,
-                         edge_count: _,
-                         graph_indices_subgraph: _,
-                         dead_end_count: _,
-                     }| {
-                        (gc > &gc_lower && gc < &gc_upper)
-                            && (total_sequence_length > &size_lower
-                                && total_sequence_length < &size_upper)
-                    },
-                )
-                .collect();
-            // let's return all the filtered segments
-            // and see if it works for now
-            match stat_vec.len() {
-                0 => bail!("No subgraphs within the bounds:\nsize_upper: {size_upper}\nsize_lower: {size_lower}\ngc_upper: {gc_upper}\ngc_lower: {gc_lower}\nTry changing limits?"),
-                1.. => {
-                    // extract all segments
-                    let segments = stat_vec.iter().flat_map(|Stat { segments, .. }| segments.clone()).collect();
-                    Ok(segments)
-                },
-                _ => unreachable!()
-            }
-        } else {
+        if self.stats.is_empty() {
             bail!("There were no segments to be extracted. Check input GFA file.");
         }
+        let mut keep = vec![false; n_segments];
+        let mut any = false;
+        for s in &self.stats {
+            if (s.gc > gc_lower && s.gc < gc_upper)
+                && (s.total_sequence_length > size_lower && s.total_sequence_length < size_upper)
+            {
+                any = true;
+                for &v in &self.segments[s.segments.clone()] {
+                    keep[v as usize] = true;
+                }
+            }
+        }
+        if !any {
+            bail!("No subgraphs within the bounds:\nsize_upper: {size_upper}\nsize_lower: {size_lower}\ngc_upper: {gc_upper}\ngc_lower: {gc_lower}\nTry changing limits?");
+        }
+        Ok(keep)
     }
 }
 
-// I've handled 'further' here really badly...
-// I want node indices & segment names printed too (maybe optionally.)
-
 /// Internal function called in `gfatk stats`.
 ///
-/// Used in `gfatk stats`, `gfatk extract-mito`, and `gfatk extract-chloro`.
+/// Used in `gfatk stats`, `gfatk extract-mito`, and `gfatk extract-chloro`:
+/// the last two write the subgraphs whose GC and length fit the organelle.
 ///
 /// For example:
 /// ```bash
 /// gfatk stats in.gfa
 /// ```
-pub fn stats(
-    matches: &clap::ArgMatches,
-    genome_type: GenomeType,
-) -> Result<Option<(GFAtk, Vec<Vec<u8>>)>> {
+pub fn stats(matches: &clap::ArgMatches, genome_type: GenomeType) -> Result<()> {
     let gfa_file = matches.get_one::<PathBuf>("GFA");
     let tabular = matches.get_flag("tabular");
-    // only passed through extract_mito
-    let mito_args = if matches!(genome_type, GenomeType::Mitochondria) {
-        let size_lower = *matches
-            .get_one::<usize>("size-lower")
-            .expect("defaulted by clap");
-        let size_upper = *matches
-            .get_one::<usize>("size-upper")
-            .expect("defaulted by clap");
-        let gc_lower = *matches
-            .get_one::<f32>("gc-lower")
-            .expect("defaulted by clap");
-        let gc_upper = *matches
-            .get_one::<f32>("gc-upper")
-            .expect("defaulted by clap");
-        Some((size_lower, size_upper, gc_lower, gc_upper))
-    } else {
-        None
+    let bounds = match genome_type {
+        GenomeType::None => None,
+        _ => Some((
+            *matches
+                .get_one::<usize>("size-lower")
+                .expect("defaulted by clap"),
+            *matches
+                .get_one::<usize>("size-upper")
+                .expect("defaulted by clap"),
+            *matches
+                .get_one::<f32>("gc-lower")
+                .expect("defaulted by clap"),
+            *matches
+                .get_one::<f32>("gc-upper")
+                .expect("defaulted by clap"),
+        )),
     };
-    // only required for extract_chloro
-    let chloro_args = if matches!(genome_type, GenomeType::Chloroplast) {
-        let size_lower = *matches
-            .get_one::<usize>("size-lower")
-            .expect("defaulted by clap");
-        let size_upper = *matches
-            .get_one::<usize>("size-upper")
-            .expect("defaulted by clap");
-        let gc_lower = *matches
-            .get_one::<f32>("gc-lower")
-            .expect("defaulted by clap");
-        let gc_upper = *matches
-            .get_one::<f32>("gc-upper")
-            .expect("defaulted by clap");
-        Some((size_lower, size_upper, gc_lower, gc_upper))
-    } else {
-        None
+    let subcommand = match genome_type {
+        GenomeType::Chloroplast => "extract-chloro",
+        GenomeType::Mitochondria => "extract-mito",
+        GenomeType::None => "stats",
     };
 
-    let gfa = match gfa_file {
-        Some(f) => {
-            let ext = f.extension();
-            match ext {
-                Some(e) => {
-                    if e == "gfa" {
-                        GFAtk(load_gfa(f)?)
-                    } else {
-                        bail!("Input is not a GFA.")
-                    }
-                }
-                None => bail!("Could not read file."),
-            }
-        }
-        None => match utils::is_stdin() {
-            true => GFAtk(load_gfa_stdin(std::io::stdin().lock())?),
-            false => bail!(
-                "No input from STDIN. Run `gfatk {} -h` for help.",
-                match genome_type {
-                    GenomeType::Chloroplast => "extract-chloro",
-                    GenomeType::Mitochondria => "extract-mito",
-                    GenomeType::None => "stats",
-                }
-            ),
-        },
-    };
+    let input = gfa_input(gfa_file, subcommand)?;
+    let gfa = Gfa::index(&input)?;
+    let stats = Stats::new(&gfa)?;
 
-    // load gfa into graph structure
-    let (graph_indices, gfa_graph) = gfa.into_digraph()?;
-
-    let subgraphs = gfa_graph.weakly_connected_components(graph_indices)?;
-
-    let mut no_subgraphs = 0;
-    let mut store_stats = Stats(Vec::new());
-
-    for id_set in &subgraphs {
-        let subgraph_gfa = GFAtk(segments_subgraph(&gfa.0, id_set.to_vec()));
-
-        let (graph_indices_subgraph, subgraph) = subgraph_gfa.into_digraph()?;
-
-        // we want to see if the subgraph is circular.
-        let is_circular = is_cyclic_directed(&subgraph.0);
-
-        use petgraph::Direction::{Incoming, Outgoing};
-
-        let dead_end_count = subgraph
-            .0
-            .node_indices()
-            .filter(|&n| {
-                let mut left = 0usize;
-                let mut right = 0usize;
-
-                // Outgoing edges (n is the source)
-                for e in subgraph.0.edges_directed(n, Outgoing) {
-                    let eid = e.id();
-                    let (u, v) = subgraph.0.edge_endpoints(eid).expect("endpoints");
-                    debug_assert_eq!(u, n);
-                    let w = subgraph.0.edge_weight(eid).expect("edge weight");
-                    // w.0 = from-orient, w.1 = to-orient
-                    let end = end_from_orient(true, w.0);
-                    match end {
-                        NodeEnd::Left => left += 1,
-                        NodeEnd::Right => right += 1,
-                    }
-                }
-
-                // Incoming edges (n is the target)
-                for e in subgraph.0.edges_directed(n, Incoming) {
-                    let eid = e.id();
-                    let (u, v) = subgraph.0.edge_endpoints(eid).expect("endpoints");
-                    debug_assert_eq!(v, n);
-                    let w = subgraph.0.edge_weight(eid).expect("edge weight");
-                    let end = end_from_orient(false, w.1);
-                    match end {
-                        NodeEnd::Left => left += 1,
-                        NodeEnd::Right => right += 1,
-                    }
-                }
-
-                // Dead-end if exactly one physical end has ≥1 links and the other is 0
-                (left == 0 && right >= 1) || (right == 0 && left >= 1)
-            })
-            .count();
-
-        // print stats
-        if !tabular && genome_type == GenomeType::None {
-            println!("Subgraph {}:", no_subgraphs + 1);
-            println!("\tNumber of nodes/segments: {}", subgraph.node_count());
-            println!("\tNumber of edges/links: {}", subgraph.edge_count());
-            println!("\tCircular: {}", is_circular);
-            println!("\tDead-end nodes: {}", dead_end_count);
-            // equivalent to id_set
-            println!("{}", graph_indices_subgraph);
-        }
-
-        let (avg_gc, cov, total_sequence_length) =
-            subgraph_gfa.sequence_stats(genome_type, tabular)?;
-
-        store_stats.push(Stat {
-            index: no_subgraphs,
-            node_count: subgraph.node_count(),
-            edge_count: subgraph.edge_count(),
-            graph_indices_subgraph,
-            gc: avg_gc,
-            cov,
-            segments: id_set.clone(),
-            total_sequence_length,
-            is_circular,
-            dead_end_count,
-        });
-
-        no_subgraphs += 1;
-    }
-
+    let mut out = stdout_writer();
     if tabular {
-        // print tabular data
-        store_stats.print_tabular();
+        stats.print_tabular(&gfa, &mut out)?;
+    } else if genome_type == GenomeType::None {
+        stats.print(&gfa, &mut out)?;
     }
 
-    // if we want to do more stat things
-    match genome_type {
-        GenomeType::Mitochondria => {
-            // should be safe to unwrap?
-            let mito_args = mito_args.unwrap();
-            return Ok(Some((
-                gfa,
-                store_stats.extract_organelle(
-                    mito_args.0,
-                    mito_args.1,
-                    mito_args.2,
-                    mito_args.3,
-                )?,
-            )));
-        }
-        GenomeType::Chloroplast => {
-            // safe to unwrap here too.
-            let chloro_args = chloro_args.unwrap();
-            return Ok(Some((
-                gfa,
-                store_stats.extract_organelle(
-                    chloro_args.0,
-                    chloro_args.1,
-                    chloro_args.2,
-                    chloro_args.3,
-                )?,
-            )));
-        }
-        GenomeType::None => {
-            if !tabular {
-                println!("Total number of subgraphs: {}", no_subgraphs)
-            }
-        }
+    if let Some((size_lower, size_upper, gc_lower, gc_upper)) = bounds {
+        let keep = stats.extract_organelle(
+            gfa.segment_count(),
+            size_lower,
+            size_upper,
+            gc_lower,
+            gc_upper,
+        )?;
+        let dropped = write_subgraph(&gfa, &keep, &mut out)?;
+        out.flush()?;
+        dropped.report();
+        let kept = keep.iter().filter(|&&k| k).count();
+        eprintln!("[+]\tExtracted {kept} of {} segments.", gfa.segment_count());
     }
+    out.flush()?;
+    Ok(())
+}
 
-    Ok(None)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_stats_of_two_subgraphs() {
+        let bytes = std::fs::read("./tests/test_subgraphs.gfa").unwrap();
+        let gfa = Gfa::index(&bytes).unwrap();
+        let stats = Stats::new(&gfa).unwrap();
+        assert_eq!(stats.stats.len(), 2);
+        let s = &stats.stats[1];
+        assert_eq!((s.node_count, s.edge_count), (3, 6));
+        assert_eq!(s.total_sequence_length, 18);
+        assert_eq!(s.total_overlap_length, 24);
+        assert_eq!(s.cov, 40.0);
+        assert_eq!(s.gc, 0.39523807);
+        assert!(s.is_circular);
+        let names: Vec<_> = stats.names(&gfa, s).collect();
+        assert_eq!(names, vec![&b"14"[..], b"15", b"16"]);
+    }
 }

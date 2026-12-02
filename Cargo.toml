@@ -16,15 +16,12 @@ categories = ["command-line-utilities"]
 license = "MIT"
 
 [dependencies]
-bstr = "1.4.0"
-petgraph = "0.6.0"
-byteorder = "1.4.3"
-itertools = "0.10.2"
 anyhow = "1.0"
-atty = "0.2"
-gfa = "0.10.1"
 clap = { version = "4.2.1", features = ["cargo"] }
 good_lp = { version = "1.15.3", default-features = false, features = ["microlp"] }
+hashbrown = "0.15"
+memchr = "2.7"
+memmap2 = "0.9"
 
 [dev-dependencies]
 assert_cmd = "2.0.4"

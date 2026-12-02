@@ -1,763 +1,491 @@
-use crate::gfa::gfa::GFAtk;
-use crate::utils::{format_usize_to_kb, GFAGraphLookups};
-use anyhow::{bail, Context, Result};
-use gfa::gfa::Orientation;
-use gfa::gfa::GFA;
-use gfa::optfields::OptFields;
-use itertools::Itertools;
-use petgraph::{
-    graph::{Graph, NodeIndex},
-    visit::{EdgeRef, IntoNodeIdentifiers, IntoNodeReferences, NodeIndexable, NodeRef},
-    Direction::Outgoing,
-    Undirected,
-};
-use std::collections::HashMap;
+//! Graph algorithms over a [`Gfa`](super::Gfa)'s links, all linear (or
+//! near-linear) in the size of the graph and without recursion, so they
+//! run on pangenome graphs with tens of millions of segments.
+
+use super::{Link, Orientation};
+use anyhow::{Context, Result};
 use std::collections::HashSet;
 
-/// A wrapper of petgraph's undirected `Graph` struct, applied to a GFA. No weights.
-pub struct GFAungraph(pub Graph<Vec<u8>, (), Undirected>);
+/// Adjacency lists in compressed sparse row form: the neighbours of node
+/// `v` are `targets[offsets[v]..offsets[v + 1]]`.
+pub struct Csr {
+    offsets: Vec<u32>,
+    targets: Vec<u32>,
+}
 
-impl GFAungraph {
-    /// The algorithm called in `gfatk extract`.
-    ///
-    /// The number of iterations of searching for neighbouring nodes can be modified.
-    ///
-    /// It's a naive algorithm, but it's fast enough for our purposes.
-    pub fn recursive_search(
-        &self,
-        sequence_id: Vec<Vec<u8>>,
-        iterations: i32,
-        collect_sequence_names: Vec<NodeIndex>,
-        graph_indices: GFAGraphLookups,
-    ) -> Result<Vec<Vec<u8>>> {
-        let gfa_graph = &self.0;
+impl Csr {
+    /// Build from `n` nodes and edges given by `each(&mut add)`, which
+    /// must report the same edges, in the same order, each time it is
+    /// called (it is called twice: once to count, once to fill). Each
+    /// node's neighbours keep the order their edges were reported in.
+    fn build(n: usize, each: impl Fn(&mut dyn FnMut(u32, u32))) -> Result<Self> {
+        let mut offsets = vec![0u32; n + 1];
+        let mut total: u64 = 0;
+        each(&mut |from, _| {
+            offsets[from as usize + 1] += 1;
+            total += 1;
+        });
+        u32::try_from(total)
+            .ok()
+            .context("More than 2^32 adjacencies: too many links for gfatk")?;
+        for v in 0..n {
+            offsets[v + 1] += offsets[v];
+        }
+        let mut targets = vec![0u32; total as usize];
+        let mut fill = offsets.clone();
+        each(&mut |from, to| {
+            let slot = &mut fill[from as usize];
+            targets[*slot as usize] = to;
+            *slot += 1;
+        });
+        Ok(Csr { offsets, targets })
+    }
 
-        let sequence_id_d = sequence_id
-            .iter()
-            .map(|e| String::from_utf8_lossy(e).to_string())
-            .join(", ");
+    /// Each link as an edge from its first segment to its second, as written.
+    pub fn directed(n: usize, links: &[Link]) -> Result<Self> {
+        Self::build(n, |add| {
+            for l in links {
+                add(l.from(), l.to());
+            }
+        })
+    }
 
-        eprintln!(
-            "[+]\tRecursively searching around nodes {} at depth {}",
-            sequence_id_d, iterations
-        );
+    /// Each link as an edge both ways, whichever way it is written.
+    pub fn undirected(n: usize, links: &[Link]) -> Result<Self> {
+        Self::build(n, |add| {
+            for l in links {
+                add(l.from(), l.to());
+                add(l.to(), l.from());
+            }
+        })
+    }
 
-        let mut collect_sequence_set: HashSet<_> = collect_sequence_names.iter().copied().collect();
+    /// For each segment, the numbers of the links at either end of it, in
+    /// file order (a link from a segment to itself is listed twice).
+    pub fn incident_links(n: usize, links: &[Link]) -> Result<Self> {
+        Self::build(n, |add| {
+            for (j, l) in links.iter().enumerate() {
+                add(l.from(), j as u32);
+                add(l.to(), j as u32);
+            }
+        })
+    }
 
-        for _ in 0..iterations {
-            // collect all the neighbours of all the current node indices
-            for index in collect_sequence_set.clone() {
-                // linked either way round: `L a + b +` joins b to a as much as a to b
-                for c in gfa_graph.neighbors_undirected(index) {
-                    // could possibly add a conditional in here.
-                    collect_sequence_set.insert(c);
+    /// The neighbours of `v`.
+    pub fn neighbours(&self, v: u32) -> &[u32] {
+        let v = v as usize;
+        &self.targets[self.offsets[v] as usize..self.offsets[v + 1] as usize]
+    }
+
+    /// The number of nodes.
+    pub fn node_count(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    /// Sort each node's neighbours and drop repeats and the node itself.
+    pub fn simplify(&mut self) {
+        let n = self.node_count();
+        let mut write = 0usize;
+        for v in 0..n {
+            let (start, end) = (self.offsets[v] as usize, self.offsets[v + 1] as usize);
+            self.targets[start..end].sort_unstable();
+            self.offsets[v] = write as u32;
+            let mut last = None;
+            for i in start..end {
+                let t = self.targets[i];
+                if t as usize != v && last != Some(t) {
+                    self.targets[write] = t;
+                    write += 1;
+                    last = Some(t);
                 }
             }
         }
-
-        // turn node indexes into sequence ID's
-        collect_sequence_set
-            .into_iter()
-            .map(|index| graph_indices.node_index_to_seg_id(index))
-            .collect()
+        self.offsets[n] = write as u32;
+        self.targets.truncate(write);
+        self.targets.shrink_to_fit();
     }
 }
 
-// weights are the orientations, used at various points, and an optional
-// coverage weight, used in gfatk linear.
-// GFA's should always specify Links in a specific direction..?
-// so digraphs should be where all the functionality lies.
+/// The weakly connected components of a graph: which component each node
+/// is in, numbered in order of each component's first node.
+pub struct Components {
+    of: Vec<u32>,
+    count: usize,
+}
 
-/// A wrapper of petgraph's directed `Graph` struct, applied to a GFA. The edge weights included are the `Orientation`'s of the adjacent segments, and the coverage of this edge.
-pub struct GFAdigraph(pub Graph<Vec<u8>, (Orientation, Orientation, Option<i64>)>);
-
-impl GFAdigraph {
-    /// The main function called from `gfatk dot`.
-    ///
-    /// It is a somewhat modified, simplified version of this:
-    /// <https://docs.rs/petgraph/latest/src/petgraph/dot.rs.html#1-349>
-    ///
-    /// Generating a DOT language output of a GFA file.
-    pub fn dot(&self, gfa: GFAtk) -> Result<()> {
-        let gfa_graph = &self.0;
-        static INDENT: &str = "    ";
-
-        println!("digraph GFA {{");
-        // print nodes
-        for node in gfa_graph.node_references() {
-            let e = gfa_graph.to_index(node.id());
-            let w = node.weight();
-            let w_d = std::str::from_utf8(&w)?;
-            let meta = gfa.node_seq_len_and_cov(w.to_vec())?;
-            println!(
-                // see https://stackoverflow.com/questions/20516143/graphviz-dot-different-fontsizes-in-same-label
-                "{}{} [ label = <<FONT POINT-SIZE=\'20\'>{}</FONT><br/><FONT POINT-SIZE=\'10\'>L: {}</FONT><br/><FONT POINT-SIZE=\'10\'>C: {}</FONT>> ];",
-                INDENT, e, w_d, format_usize_to_kb(meta.0), meta.1
-            );
-        }
-        // print edges
-        for edge in gfa_graph.edge_references() {
-            let from = gfa_graph.to_index(edge.source());
-            let to = gfa_graph.to_index(edge.target());
-            let from_o = edge.weight().0;
-            let to_o = edge.weight().1;
-
-            let arrowhead_shape = match to_o {
-                Orientation::Forward => "ornormal",
-                Orientation::Backward => "olnormal",
-            };
-
-            let ec = edge
-                .weight()
-                .2
-                .context(format!("No edge weight for edge {:?}", edge))?;
-
-            println!("{}{} -> {} [ label = \"  {}  \" taillabel = \"  {}  \" headlabel = \"  {}  \" arrowhead = \"{}\" ];", 
-                INDENT,
-                from,
-                to,
-                ec,
-                from_o,
-                to_o,
-                arrowhead_shape
-            );
-        }
-
-        println!("}}");
-
-        Ok(())
+impl Components {
+    /// The component of node `v`.
+    pub fn of(&self, v: u32) -> u32 {
+        self.of[v as usize]
     }
-    // we want weakly connected components, as there may only be an edge in one
-    // orientation (perhaps unlikely... but still)
 
-    /// Split the GFA digraph into subgraphs which are the weakly connected components of the graph.
-    ///
-    /// Taken from <https://github.com/Qiskit/retworkx/blob/79900cf8da0c0665ac5ce1ccb0f57373434b14b8/src/connectivity/mod.rs>
-    pub fn weakly_connected_components(
-        &self,
-        graph_indices: GFAGraphLookups,
-    ) -> Result<Vec<Vec<Vec<u8>>>> {
-        let graph = &self.0;
-        let mut seen: HashSet<NodeIndex> = HashSet::with_capacity(graph.node_count());
-        let mut out_vec: Vec<Vec<Vec<u8>>> = Vec::new();
+    /// The number of components.
+    pub fn count(&self) -> usize {
+        self.count
+    }
 
-        for node in graph.node_indices() {
-            if !seen.contains(&node) {
-                // BFS node generator
+    /// Each component's nodes, in node order: component `c`'s are
+    /// `nodes[offsets[c]..offsets[c + 1]]`.
+    pub fn members(&self) -> (Vec<u32>, Vec<u32>) {
+        let mut offsets = vec![0u32; self.count + 1];
+        for &c in &self.of {
+            offsets[c as usize + 1] += 1;
+        }
+        for c in 0..self.count {
+            offsets[c + 1] += offsets[c];
+        }
+        let mut fill = offsets.clone();
+        let mut nodes = vec![0u32; self.of.len()];
+        for (v, &c) in self.of.iter().enumerate() {
+            let slot = &mut fill[c as usize];
+            nodes[*slot as usize] = v as u32;
+            *slot += 1;
+        }
+        (offsets, nodes)
+    }
+}
 
-                let mut component_set: std::collections::BTreeSet<NodeIndex> =
-                    std::collections::BTreeSet::new();
+/// Union-find over the links, then component numbers in node order.
+pub fn components(n: usize, links: &[Link]) -> Components {
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            let grandparent = parent[parent[x as usize] as usize];
+            parent[x as usize] = grandparent;
+            x = grandparent;
+        }
+        x
+    }
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    let mut rank = vec![0u8; n];
+    for l in links {
+        let (a, b) = (find(&mut parent, l.from()), find(&mut parent, l.to()));
+        if a == b {
+            continue;
+        }
+        let (a, b) = if rank[a as usize] < rank[b as usize] {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        parent[b as usize] = a;
+        if rank[a as usize] == rank[b as usize] {
+            rank[a as usize] += 1;
+        }
+    }
+    drop(rank);
+    let mut label = vec![u32::MAX; n];
+    let mut of = vec![0u32; n];
+    let mut count = 0u32;
+    for v in 0..n as u32 {
+        let root = find(&mut parent, v) as usize;
+        if label[root] == u32::MAX {
+            label[root] = count;
+            count += 1;
+        }
+        of[v as usize] = label[root];
+    }
+    Components {
+        of,
+        count: count as usize,
+    }
+}
 
-                let mut bfs_seen: HashSet<NodeIndex> = HashSet::new();
-
-                let mut next_level: HashSet<NodeIndex> = HashSet::new();
-
-                next_level.insert(node);
-
-                while !next_level.is_empty() {
-                    let this_level = next_level;
-
-                    next_level = HashSet::new();
-
-                    for bfs_node in this_level {
-                        if !bfs_seen.contains(&bfs_node) {
-                            component_set.insert(bfs_node);
-
-                            bfs_seen.insert(bfs_node);
-
-                            for neighbor in graph.neighbors_undirected(bfs_node) {
-                                next_level.insert(neighbor);
-                            }
-                        }
-                    }
-                }
-                let set_to_vec: Vec<_> = component_set.iter().cloned().collect();
-                // convert node indices to segment ID's
-                let x = set_to_vec
-                    .iter()
-                    .map(|e| {
-                        let seg_id = match graph_indices.node_index_to_seg_id(*e) {
-                            Ok(s) => s,
-                            Err(err) => bail!(
-                                "NodeIndex {:?} could not be converted to segment ID.\n{}",
-                                e,
-                                err
-                            ),
-                        };
-                        Ok(seg_id)
-                    })
-                    .collect::<Result<Vec<Vec<u8>>>>();
-
-                out_vec.push(x?);
-
-                seen.extend(bfs_seen);
+/// For each node, whether it lies on a directed cycle of links followed
+/// as written (from -> to), or downstream of one (Kahn's algorithm: the
+/// nodes never freed of incoming edges). A weakly connected component has
+/// a cycle exactly when one of its nodes is marked.
+pub fn on_or_after_cycle(n: usize, links: &[Link]) -> Result<Vec<bool>> {
+    let out = Csr::directed(n, links)?;
+    let mut indegree = vec![0u32; n];
+    for l in links {
+        indegree[l.to() as usize] += 1;
+    }
+    let mut ready: Vec<u32> = (0..n as u32)
+        .filter(|&v| indegree[v as usize] == 0)
+        .collect();
+    while let Some(v) = ready.pop() {
+        for &t in out.neighbours(v) {
+            let d = &mut indegree[t as usize];
+            *d -= 1;
+            if *d == 0 {
+                ready.push(t);
             }
         }
-        Ok(out_vec)
+    }
+    Ok(indegree.into_iter().map(|d| d > 0).collect())
+}
+
+/// The nodes `gfatk trim` keeps: the 2-core, what is left after
+/// repeatedly removing every node linked (either way round) to fewer than
+/// two other nodes still present.
+pub fn two_core(n: usize, links: &[Link]) -> Result<Vec<bool>> {
+    let mut adjacency = Csr::undirected(n, links)?;
+    adjacency.simplify();
+    let mut degree: Vec<u32> = (0..n as u32)
+        .map(|v| adjacency.neighbours(v).len() as u32)
+        .collect();
+    let mut removed: Vec<bool> = degree.iter().map(|&d| d < 2).collect();
+    let mut queue: Vec<u32> = (0..n as u32).filter(|&v| removed[v as usize]).collect();
+    while let Some(v) = queue.pop() {
+        for &u in adjacency.neighbours(v) {
+            if removed[u as usize] {
+                continue;
+            }
+            degree[u as usize] -= 1;
+            if degree[u as usize] < 2 {
+                removed[u as usize] = true;
+                queue.push(u);
+            }
+        }
+    }
+    Ok(removed.into_iter().map(|r| !r).collect())
+}
+
+/// The nodes within `rounds` links (either way round) of `seeds`.
+pub fn neighbourhood(n: usize, links: &[Link], seeds: &[u32], rounds: i32) -> Result<Vec<bool>> {
+    let adjacency = Csr::undirected(n, links)?;
+    let mut seen = vec![false; n];
+    let mut frontier = Vec::new();
+    for &s in seeds {
+        if !seen[s as usize] {
+            seen[s as usize] = true;
+            frontier.push(s);
+        }
+    }
+    for _ in 0..rounds.max(0) {
+        let mut next = Vec::new();
+        for &v in &frontier {
+            for &u in adjacency.neighbours(v) {
+                if !seen[u as usize] {
+                    seen[u as usize] = true;
+                    next.push(u);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Ok(seen)
+}
+
+/// An edge `gfatk linear` can take: leave a node on `from_orient`, enter
+/// `to` on `to_orient`.
+#[derive(Clone, Copy, Debug)]
+struct WalkEdge {
+    from_orient: Orientation,
+    to: u32,
+    to_orient: Orientation,
+    coverage: i64,
+}
+
+/// A written link, with its nodes numbered within a (sub)graph.
+pub type LocalLink = (u32, Orientation, u32, Orientation, Option<i64>);
+
+/// The graph `gfatk linear` walks: each link as written, plus its reverse
+/// complement where the GFA doesn't write that too (`L a + b +` also
+/// licenses b- -> a-). Each node's out-edges keep the order they were
+/// added in, which decides ties.
+pub struct WalkGraph {
+    offsets: Vec<u32>,
+    edges: Vec<WalkEdge>,
+}
+
+impl WalkGraph {
+    /// `n` nodes and the written links among them.
+    pub fn new(n: usize, written: &[LocalLink]) -> Result<Self> {
+        let mut added: Vec<(u32, WalkEdge)> = Vec::with_capacity(written.len() * 2);
+        let mut present: HashSet<(u32, u32, Orientation, Orientation)> = HashSet::new();
+        for &(from, from_orient, to, to_orient, ec) in written {
+            present.insert((from, to, from_orient, to_orient));
+            added.push((
+                from,
+                WalkEdge {
+                    from_orient,
+                    to,
+                    to_orient,
+                    coverage: ec.unwrap_or(0),
+                },
+            ));
+        }
+        for &(from, from_orient, to, to_orient, ec) in written {
+            let (rc_from, rc_to) = (to_orient.flip(), from_orient.flip());
+            if present.insert((to, from, rc_from, rc_to)) {
+                added.push((
+                    to,
+                    WalkEdge {
+                        from_orient: rc_from,
+                        to: from,
+                        to_orient: rc_to,
+                        coverage: ec.unwrap_or(0),
+                    },
+                ));
+            }
+        }
+        let csr = Csr::build(n, |add| {
+            for (i, (from, _)) in added.iter().enumerate() {
+                add(*from, i as u32);
+            }
+        })?;
+        let edges = csr.targets.iter().map(|&i| added[i as usize].1).collect();
+        Ok(WalkGraph {
+            offsets: csr.offsets,
+            edges,
+        })
     }
 
-    /// The main function called from `gfatk linear`.
-    ///
-    /// Builds a linear representation of the GFA with a greedy, budget-bounded
-    /// walk of the graph, rather than exhaustively enumerating every simple
-    /// path between every pair of nodes (which is combinatorially explosive
-    /// and prone to stack overflows on complex, repeat-rich graphs).
-    ///
-    /// Each node is given a "visit budget": how many times the walk may pass
-    /// through it. Without coverage information every node gets a budget of
-    /// 1. With `-i`, the budget is the node's coverage relative to the
-    /// lowest-coverage node in the graph (`rel_coverage_map`), so repeat
-    /// segments can legitimately be walked through more than once.
-    ///
-    /// The walk is attempted from every node, in both orientations, and the
-    /// walk with the highest cumulative edge coverage is kept. Because each
-    /// walk is bounded by the total visit budget and touches each edge a
-    /// bounded number of times, this scales to large graphs without
-    /// recursion.
-    pub fn all_paths_all_node_pairs(
-        &self,
-        graph_indices: &GFAGraphLookups,
-        rel_coverage_map: Option<&HashMap<NodeIndex, usize>>,
-    ) -> Result<(Vec<(NodeIndex, Orientation)>, Vec<Vec<u8>>, String)> {
-        let graph = &self.0;
+    fn out_edges(&self, v: u32) -> &[WalkEdge] {
+        let v = v as usize;
+        &self.edges[self.offsets[v] as usize..self.offsets[v + 1] as usize]
+    }
 
-        let base_budget: HashMap<NodeIndex, usize> = graph
-            .node_identifiers()
-            .map(|node| {
-                let budget = rel_coverage_map
-                    .and_then(|map| map.get(&node).copied())
-                    .unwrap_or(1)
-                    .max(1);
-                (node, budget)
-            })
-            .collect();
-
-        let mut best: Option<(Vec<(NodeIndex, Orientation)>, i64)> = None;
-
-        for start in graph.node_identifiers() {
-            for start_orientation in [Orientation::Forward, Orientation::Backward] {
-                let (path, coverage) =
-                    greedy_walk(graph, start, start_orientation, base_budget.clone());
-
-                let is_better = match &best {
+    /// The greedy walk with the highest summed edge coverage, over walks
+    /// from every node on both strands (ties: the longer walk, then the
+    /// first found). Each walk passes through node `v` at most
+    /// `budget[v]` times, and at each step takes the out-edge that
+    /// continues its strand, has budget left at its target, and has the
+    /// highest coverage (ties: the lower-numbered target, then the edge
+    /// added first). Returns `None` for an empty graph.
+    pub fn best_walk(&self, budget: &[u32]) -> Option<(Vec<(u32, Orientation)>, i64)> {
+        let n = self.offsets.len() - 1;
+        let mut left = budget.to_vec();
+        let mut touched: Vec<u32> = Vec::new();
+        let mut path: Vec<(u32, Orientation)> = Vec::new();
+        let mut best: Option<(Vec<(u32, Orientation)>, i64)> = None;
+        for start in 0..n as u32 {
+            for start_orient in [Orientation::Forward, Orientation::Backward] {
+                path.clear();
+                let mut coverage = 0i64;
+                if left[start as usize] > 0 {
+                    left[start as usize] -= 1;
+                    touched.push(start);
+                    path.push((start, start_orient));
+                    let (mut at, mut orient) = (start, start_orient);
+                    loop {
+                        let mut next: Option<&WalkEdge> = None;
+                        for e in self.out_edges(at) {
+                            if e.from_orient != orient || left[e.to as usize] == 0 {
+                                continue;
+                            }
+                            let better = match next {
+                                None => true,
+                                Some(b) => {
+                                    (e.coverage, std::cmp::Reverse(e.to))
+                                        > (b.coverage, std::cmp::Reverse(b.to))
+                                }
+                            };
+                            if better {
+                                next = Some(e);
+                            }
+                        }
+                        let Some(e) = next else { break };
+                        coverage += e.coverage;
+                        left[e.to as usize] -= 1;
+                        touched.push(e.to);
+                        path.push((e.to, e.to_orient));
+                        at = e.to;
+                        orient = e.to_orient;
+                    }
+                }
+                for v in touched.drain(..) {
+                    left[v as usize] = budget[v as usize];
+                }
+                let better = match &best {
                     None => true,
                     Some((best_path, best_coverage)) => {
                         coverage > *best_coverage
                             || (coverage == *best_coverage && path.len() > best_path.len())
                     }
                 };
-                if is_better {
-                    best = Some((path, coverage));
+                if better {
+                    best = Some((path.clone(), coverage));
                 }
             }
         }
-
-        let final_path = best.context("There was no highest coverage path.")?;
-
-        eprintln!("[+]\tHighest cumulative coverage path = {}", final_path.1);
-
-        let mut chosen_path_string = Vec::new();
-        let final_path_node_pairs = final_path.0.windows(2);
-        for (index, pair) in final_path_node_pairs.enumerate() {
-            let from = pair[0].0;
-            let from_orient = pair[0].1;
-            let to = pair[1].0;
-            let to_orient = pair[1].1;
-
-            // get segment ID from Node Indices
-            let from_inner = graph_indices.node_index_to_seg_id(from)?;
-            let to_inner = graph_indices.node_index_to_seg_id(to)?;
-            let from = std::str::from_utf8(&from_inner).unwrap();
-            let to = std::str::from_utf8(&to_inner).unwrap();
-
-            // no spaces between the formatted strings
-            if index == 0 {
-                chosen_path_string.push(format!("{}{},{}{}", from, from_orient, to, to_orient));
-            } else {
-                chosen_path_string.push(format!(",{}{}", to, to_orient));
-            }
-        }
-
-        eprintln!(
-            "[+]\tChosen path through graph: {}",
-            chosen_path_string.join("")
-        );
-
-        // make a vector of nodes not in the final path
-        // these will be passed later and printed to a fasta.
-        let final_path_set: HashSet<_> = final_path.0.iter().map(|(e, _f)| *e).collect();
-
-        let difference: Vec<_> = graph
-            .node_identifiers()
-            .filter(|item| !final_path_set.contains(item))
-            .collect();
-
-        let difference_ids: Result<Vec<Vec<u8>>> = difference
-            .iter()
-            .map(|e| graph_indices.node_index_to_seg_id(*e))
-            .collect();
-
-        // the fasta header should contain the tool, path information, and coverage
-        let fasta_header = format!(
-            "gfatk_linear:path={}:coverage={}",
-            chosen_path_string.join(""),
-            final_path.1
-        );
-
-        Ok((final_path.0.to_vec(), difference_ids?, fasta_header))
-    }
-
-    /// Simple wrapper of `Graph.node_count()` in petgraph.
-    pub fn node_count(&self) -> usize {
-        let gfa_graph = &self.0;
-
-        gfa_graph.node_count()
-    }
-
-    /// Simple wrapper of `Graph.edge_count()` in petgraph.
-    pub fn edge_count(&self) -> usize {
-        let gfa_graph = &self.0;
-
-        gfa_graph.edge_count()
-    }
-
-    /// Trim a graph to include only nodes connected to two or more other nodes.
-    ///
-    /// This algorithm will loop for as long as the longest branch in the GFA yields a segment connected to only a single node.
-    pub fn trim(&self, graph_indices: GFAGraphLookups) -> Vec<Vec<u8>> {
-        let gfa_graph = &self.0;
-
-        let mut all_nodes = HashSet::new();
-        // get all node indices into a hashset
-        for (node_index, _) in gfa_graph.node_references() {
-            all_nodes.insert(node_index);
-        }
-
-        // initiate new hashset for the nodes we remove
-        let mut removed_nodes = HashSet::new();
-        // keep track of the number of removed nodes in a vector
-        let mut track_removed_nodes = Vec::new();
-        // index for the above vector, keeping track of iterations
-        let mut index = 0;
-        loop {
-            // iterate over the nodes
-            for (node_index, _) in gfa_graph.node_references() {
-                // how many neighbours for this particular node?
-                // every other segment this one is linked to, whichever
-                // way round the link is written
-                let neighbours = gfa_graph
-                    .neighbors_undirected(node_index)
-                    .filter(|n| *n != node_index)
-                    .collect::<HashSet<_>>();
-
-                // fewer than two neighbours left once the removed ones
-                // are discounted
-                if neighbours
-                    .difference(&removed_nodes)
-                    .collect::<HashSet<_>>()
-                    .len()
-                    < 2
-                {
-                    removed_nodes.insert(node_index);
-                }
-            }
-            // push the length
-            // if the previous length is the same as the current,
-            // there are no more nodes to delete.
-            track_removed_nodes.push(removed_nodes.len());
-            if track_removed_nodes.get(index).unwrap()
-                == track_removed_nodes.get(index - 1).unwrap_or(&0)
-            {
-                break;
-            }
-            index += 1;
-        }
-        // print for user info
-        for el in &removed_nodes {
-            let seg_id = graph_indices.node_index_to_seg_id(*el).unwrap();
-            eprintln!(
-                "[+]\tRemoved segment {} from GFA.",
-                std::str::from_utf8(&seg_id).unwrap()
-            );
-        }
-
-        all_nodes
-            .difference(&removed_nodes)
-            .map(|e| graph_indices.node_index_to_seg_id(*e).unwrap())
-            .collect::<Vec<_>>()
-    }
-}
-
-/// Perform a single greedy, budget-bounded walk through the graph, starting
-/// at `start_node` with orientation `start_orientation`.
-///
-/// At each step, among the outgoing edges whose orientation continues the
-/// current strand (`edge.weight().0 == current_orientation`, the same rule
-/// used to stitch the final path together) and whose target node still has
-/// visit budget remaining, the edge with the highest coverage is followed.
-/// The walk stops at a dead end. Because every node's budget is finite and
-/// strictly decreases on each visit, the walk is guaranteed to terminate in
-/// a bounded number of steps with no recursion, so it scales to large or
-/// highly cyclic/repeat-rich graphs that would otherwise force an
-/// exhaustive path search to blow the stack.
-fn greedy_walk(
-    graph: &Graph<Vec<u8>, (Orientation, Orientation, Option<i64>)>,
-    start_node: NodeIndex,
-    start_orientation: Orientation,
-    mut budget: HashMap<NodeIndex, usize>,
-) -> (Vec<(NodeIndex, Orientation)>, i64) {
-    let start_budget = budget.entry(start_node).or_insert(1);
-    if *start_budget == 0 {
-        return (Vec::new(), 0);
-    }
-    *start_budget -= 1;
-
-    let mut path = vec![(start_node, start_orientation)];
-    let mut total_coverage: i64 = 0;
-    let mut current = start_node;
-    let mut current_orientation = start_orientation;
-
-    loop {
-        let next_edge = graph
-            .edges_directed(current, Outgoing)
-            .filter(|edge| {
-                edge.weight().0 == current_orientation
-                    && budget.get(&edge.target()).copied().unwrap_or(0) > 0
-            })
-            .max_by_key(|edge| {
-                (
-                    edge.weight().2.unwrap_or(0),
-                    std::cmp::Reverse(edge.target().index()),
-                )
-            });
-
-        let edge = match next_edge {
-            Some(edge) => edge,
-            None => break,
-        };
-
-        let next_node = edge.target();
-        let next_orientation = edge.weight().1;
-        total_coverage += edge.weight().2.unwrap_or(0);
-
-        *budget.get_mut(&next_node).unwrap() -= 1;
-        path.push((next_node, next_orientation));
-
-        current = next_node;
-        current_orientation = next_orientation;
-    }
-
-    (path, total_coverage)
-}
-
-/// Returns a subgraph GFA that only contains elements with the provided segment names.
-///
-/// Taken from <https://github.com/chfi/rs-gfa-utils/blob/master/src/subgraph.rs>
-pub fn segments_subgraph<T: OptFields + Clone>(
-    gfa: &GFA<Vec<u8>, T>,
-    segment_names: Vec<Vec<u8>>,
-) -> GFA<Vec<u8>, T> {
-    let segments = gfa
-        .segments
-        .iter()
-        .filter(|s| segment_names.contains(&s.name))
-        .cloned()
-        .collect();
-
-    let links = gfa
-        .links
-        .iter()
-        .filter(|l| {
-            segment_names.contains(&l.from_segment) && segment_names.contains(&l.to_segment)
-        })
-        .cloned()
-        .collect();
-
-    let containments = gfa
-        .containments
-        .iter()
-        .filter(|l| {
-            segment_names.contains(&l.container_name) && segment_names.contains(&l.contained_name)
-        })
-        .cloned()
-        .collect();
-
-    let paths: Vec<_> = gfa
-        .paths
-        .iter()
-        .filter(|p| p.iter().any(|(s, _)| segment_names.contains(&s.to_vec())))
-        .cloned()
-        .collect();
-
-    GFA {
-        header: gfa.header.clone(),
-        segments,
-        links,
-        paths,
-        containments,
+        best
     }
 }
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
+    use Orientation::{Backward as B, Forward as F};
 
-    // we want to make a test graph to play with
-    // make the inner graph representation of:
-    // ./examples/mito_NC_037304.1.MZ323108.1.fasta.BOTH.HiFiMapped.bam.filtered.1k.gfa
-
-    fn make_graph() -> GFAdigraph {
-        let mut graph = Graph::<Vec<u8>, (Orientation, Orientation, Option<i64>)>::new();
-
-        // node weights are usize
-        let node0 = graph.add_node("0".as_bytes().to_vec());
-        let node1 = graph.add_node("1".as_bytes().to_vec());
-        let node2 = graph.add_node("2".as_bytes().to_vec());
-        let node3 = graph.add_node("3".as_bytes().to_vec());
-        let node4 = graph.add_node("4".as_bytes().to_vec());
-        let node5 = graph.add_node("5".as_bytes().to_vec());
-
-        // we create the following graph
-        //
-        //  0 <-----> 3 <-----> 1
-        //    \     / ˄ \     /
-        //      \ /   |   \ /
-        //      / \   |   / \
-        //    /     \ ˅ /     \
-        //  5 <-----> 2 <-----> 4
-        //
-
-        graph.extend_with_edges(&[
-            (
-                node0,
-                node3,
-                (Orientation::Backward, Orientation::Backward, Some(379)),
-            ),
-            (
-                node0,
-                node2,
-                (Orientation::Forward, Orientation::Backward, Some(338)),
-            ),
-            (
-                node1,
-                node3,
-                (Orientation::Backward, Orientation::Backward, Some(380)),
-            ),
-            (
-                node1,
-                node2,
-                (Orientation::Forward, Orientation::Backward, Some(374)),
-            ),
-            (
-                node2,
-                node4,
-                (Orientation::Backward, Orientation::Forward, Some(347)),
-            ),
-            (
-                node2,
-                node5,
-                (Orientation::Backward, Orientation::Forward, Some(399)),
-            ),
-            (
-                node2,
-                node1,
-                (Orientation::Forward, Orientation::Backward, Some(374)),
-            ),
-            (
-                node2,
-                node0,
-                (Orientation::Forward, Orientation::Backward, Some(338)),
-            ),
-            (
-                node3,
-                node5,
-                (Orientation::Backward, Orientation::Backward, Some(397)),
-            ),
-            (
-                node3,
-                node4,
-                (Orientation::Backward, Orientation::Backward, Some(349)),
-            ),
-            (
-                node3,
-                node1,
-                (Orientation::Forward, Orientation::Forward, Some(380)),
-            ),
-            (
-                node3,
-                node0,
-                (Orientation::Forward, Orientation::Forward, Some(379)),
-            ),
-            (
-                node4,
-                node2,
-                (Orientation::Backward, Orientation::Forward, Some(347)),
-            ),
-            (
-                node4,
-                node3,
-                (Orientation::Forward, Orientation::Forward, Some(349)),
-            ),
-            (
-                node5,
-                node2,
-                (Orientation::Backward, Orientation::Forward, Some(399)),
-            ),
-            (
-                node5,
-                node3,
-                (Orientation::Forward, Orientation::Forward, Some(397)),
-            ),
-        ]);
-
-        GFAdigraph(graph)
+    fn link(from: u32, to: u32) -> Link {
+        Link::new(from, F, to, F, 0)
     }
 
-    // there are 6 nodes in this graph
     #[test]
-    fn test_node_count() {
-        let graph = make_graph();
-
-        assert_eq!(graph.node_count(), 6);
-    }
-
-    // there are 16 edges in this graph (incl +/- orientations)
-    #[test]
-    fn test_edge_count() {
-        let graph = make_graph();
-
-        assert_eq!(graph.edge_count(), 16);
-    }
-
-    // a single greedy walk should actually move through the graph, following
-    // real, orientation-consistent edges, rather than getting stuck immediately.
-    #[test]
-    fn test_greedy_walk() {
-        let graph = make_graph();
-
-        let budget: HashMap<NodeIndex, usize> = graph.0.node_indices().map(|n| (n, 1)).collect();
-
-        let (path, _coverage) =
-            greedy_walk(&graph.0, NodeIndex::new(0), Orientation::Forward, budget);
-
-        assert_eq!(path[0], (NodeIndex::new(0), Orientation::Forward));
-        assert!(path.len() > 1);
-    }
-
-    // this is a regression test for the bug this greedy walk replaced: exhaustively
-    // enumerating every simple path between every pair of nodes via recursion blew
-    // the stack on large, cyclic/repeat-rich graphs (like complex mitochondria
-    // assemblies). this builds a large graph with many cycles and checks that
-    // linearising it completes without overflowing the stack.
-    #[test]
-    fn test_large_cyclic_graph_does_not_overflow() {
-        let mut graph = Graph::<Vec<u8>, (Orientation, Orientation, Option<i64>)>::new();
-
-        let n = 2000;
-        let nodes: Vec<NodeIndex> = (0..n)
-            .map(|i| graph.add_node(i.to_string().into_bytes()))
-            .collect();
-
-        for i in 0..n - 1 {
-            graph.add_edge(
-                nodes[i],
-                nodes[i + 1],
-                (Orientation::Forward, Orientation::Forward, Some(1)),
-            );
-            // add a few edges back to earlier nodes to create lots of cycles,
-            // mimicking the repeat structure of a complex mitochondrial graph.
-            if i >= 3 {
-                graph.add_edge(
-                    nodes[i],
-                    nodes[i - 3],
-                    (Orientation::Forward, Orientation::Forward, Some(1)),
-                );
-            }
-        }
-
-        let gfa_graph = GFAdigraph(graph);
-
-        let lookup = GFAGraphLookups::from_pairs(
-            nodes
-                .iter()
-                .enumerate()
-                .map(|(i, &node_index)| crate::utils::GFAGraphPair {
-                    node_index,
-                    seg_id: i.to_string().into_bytes(),
-                })
-                .collect(),
+    fn test_components_number_in_node_order() {
+        // 0-2, 1-3, 4 alone
+        let c = components(5, &[link(2, 0), link(3, 1)]);
+        assert_eq!(c.count(), 3);
+        assert_eq!(
+            (c.of(0), c.of(1), c.of(2), c.of(3), c.of(4)),
+            (0, 1, 0, 1, 2)
         );
-
-        let result = gfa_graph.all_paths_all_node_pairs(&lookup, None);
-        assert!(result.is_ok());
+        let (offsets, nodes) = c.members();
+        assert_eq!(offsets, vec![0, 2, 4, 5]);
+        assert_eq!(nodes, vec![0, 2, 1, 3, 4]);
     }
 
-    //
     #[test]
-    fn test_path_generation_incl_node_cov() {
-        let graph = make_graph();
+    fn test_cycles_as_written() {
+        // 0 -> 1 -> 2 -> 0 is a cycle and 3 hangs off it; 4 -> 5 isn't
+        let links = [link(0, 1), link(1, 2), link(2, 0), link(2, 3), link(4, 5)];
+        let marked = on_or_after_cycle(6, &links).unwrap();
+        assert_eq!(marked, vec![true, true, true, true, false, false]);
+        // a self link is a cycle
+        assert_eq!(on_or_after_cycle(1, &[link(0, 0)]).unwrap(), vec![true]);
+    }
 
-        let mut map: HashMap<NodeIndex, usize> = HashMap::new();
+    #[test]
+    fn test_two_core_peels_branches_and_ignores_self_links_and_repeats() {
+        // triangle 0-1-2, with a tail 2-3-4, and 4 linked to itself twice
+        let links = [
+            link(0, 1),
+            link(1, 2),
+            link(2, 0),
+            link(2, 3),
+            link(3, 4),
+            link(4, 4),
+            link(4, 4),
+            link(3, 4),
+        ];
+        assert_eq!(
+            two_core(5, &links).unwrap(),
+            vec![true, true, true, false, false]
+        );
+    }
 
-        // we can provide a map to say we want to visit certain nodes twice
-        map.insert(NodeIndex::new(0), 1);
-        map.insert(NodeIndex::new(1), 1);
-        map.insert(NodeIndex::new(2), 2);
-        map.insert(NodeIndex::new(3), 2);
-        map.insert(NodeIndex::new(4), 1);
-        map.insert(NodeIndex::new(5), 1);
+    #[test]
+    fn test_neighbourhood_counts_rounds_either_way_round() {
+        // a chain 0 - 1 - 2 - 3, written in both directions
+        let links = [link(0, 1), link(2, 1), link(2, 3)];
+        assert_eq!(
+            neighbourhood(4, &links, &[0], 2).unwrap(),
+            vec![true, true, true, false]
+        );
+        assert_eq!(
+            neighbourhood(4, &links, &[0], 0).unwrap(),
+            vec![true, false, false, false]
+        );
+    }
 
-        let lookup = GFAGraphLookups::from_pairs(vec![
-            crate::utils::GFAGraphPair {
-                node_index: NodeIndex::new(0),
-                seg_id: "4".as_bytes().to_vec(),
-            },
-            crate::utils::GFAGraphPair {
-                node_index: NodeIndex::new(2),
-                seg_id: "6".as_bytes().to_vec(),
-            },
-            crate::utils::GFAGraphPair {
-                node_index: NodeIndex::new(5),
-                seg_id: "9".as_bytes().to_vec(),
-            },
-            crate::utils::GFAGraphPair {
-                node_index: NodeIndex::new(3),
-                seg_id: "7".as_bytes().to_vec(),
-            },
-            crate::utils::GFAGraphPair {
-                node_index: NodeIndex::new(1),
-                seg_id: "5".as_bytes().to_vec(),
-            },
-            crate::utils::GFAGraphPair {
-                node_index: NodeIndex::new(4),
-                seg_id: "8".as_bytes().to_vec(),
-            },
-        ]);
-
-        // generate the path
-        let (path, _not_in_path, fasta_header) =
-            graph.all_paths_all_node_pairs(&lookup, Some(&map)).unwrap();
-
-        // exhaustive search (see git history of this test) established 2625 as the
-        // true maximum cumulative coverage achievable under this coverage map, via
-        // one of two nodewise-equivalent optimal routes. the greedy walk explores a
-        // superset of starting points/orientations, so it may land on either of
-        // those two routes, or another route of equal coverage - what matters is
-        // that it actually finds the true optimum and respects every node's visit
-        // budget (node2 and node3 twice, everything else once), not the exact node
-        // order.
-        assert!(fasta_header.contains("coverage=2625"));
-
-        let mut visit_counts: HashMap<NodeIndex, usize> = HashMap::new();
-        for (node, _orientation) in &path {
-            *visit_counts.entry(*node).or_insert(0) += 1;
-        }
-        for (node, expected_visits) in &map {
-            assert_eq!(
-                visit_counts.get(node).copied().unwrap_or(0),
-                *expected_visits
-            );
-        }
+    #[test]
+    fn test_best_walk_follows_strands_and_budget() {
+        // a+ -> b+ (coverage 5) and a+ -> c- (coverage 3)
+        let g = WalkGraph::new(3, &[(0, F, 1, F, Some(5)), (0, F, 2, B, Some(3))]).unwrap();
+        let (path, coverage) = g.best_walk(&[1, 1, 1]).unwrap();
+        // a+ -> b+ beats c+ -> a- (the reverse complement of a+ -> c-);
+        // b- -> a- ties with it and is found later
+        assert_eq!(path, vec![(0, F), (1, F)]);
+        assert_eq!(coverage, 5);
+        // a circle, with budget to pass through a twice
+        let g = WalkGraph::new(2, &[(0, F, 1, F, Some(2)), (1, F, 0, F, Some(2))]).unwrap();
+        let (path, coverage) = g.best_walk(&[2, 1]).unwrap();
+        assert_eq!(coverage, 4);
+        assert_eq!(path, vec![(0, F), (1, F), (0, F)]);
     }
 }

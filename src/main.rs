@@ -11,7 +11,23 @@ use gfatk::{
     trim,
 };
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(e) = run() {
+        // a reader that stops early (`gfatk fasta big.gfa | head`) is not an error
+        let broken_pipe = e.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+        });
+        if broken_pipe {
+            std::process::exit(0);
+        }
+        eprintln!("Error: {e:?}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
     let matches = Command::new("gfatk")
         .version(crate_version!())
         .propagate_version(true)
@@ -330,7 +346,7 @@ fn main() -> Result<()> {
         )
         .subcommand(
             Command::new("rename")
-                .about("Rename the segment ID's of a GFA.")
+                .about("Rename the segments of a GFA to their order in the file, counting from 0.")
                 .arg(
                     Arg::new("GFA")
                         .value_parser(value_parser!(PathBuf))

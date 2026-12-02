@@ -28,8 +28,8 @@
 //! recombination-bubble arms: a real, alternate local conformation that lost
 //! out to the dominant path, not a data gap.
 
+use crate::gfa::Orientation;
 use anyhow::{Context, Result};
-use gfa::gfa::Orientation;
 use good_lp::{
     variable, Expression, ProblemVariables, Solution, SolutionStatus, SolverModel, Variable,
     WithTimeLimit,
@@ -40,8 +40,8 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
 use crate::gaf::{read_gaf_evidence, GafRecord};
-use crate::gfa::gfa::GFAtk;
-use crate::load::{load_gfa, load_gfa_stdin};
+use crate::gfa::Gfa;
+use crate::load::{map_file, stdin_input};
 use crate::utils;
 
 type Seg = Vec<u8>;
@@ -1800,30 +1800,27 @@ pub fn resolve(matches: &clap::ArgMatches) -> Result<()> {
         .expect("defaulted by clap");
     let no_bubble_fasta = matches.get_flag("no-bubble-fasta");
 
-    let gfa: GFAtk = match gfa_file {
-        Some(f) => GFAtk(load_gfa(f)?),
-        None => match utils::is_stdin() {
-            true => GFAtk(load_gfa_stdin(std::io::stdin().lock())?),
-            false => anyhow::bail!("No input from STDIN. Run `gfatk resolve -h` for help."),
-        },
+    let input = match gfa_file {
+        Some(f) => map_file(f)?,
+        None => stdin_input("resolve")?,
     };
+    let gfa = Gfa::index(&input)?;
 
     let mut segments: HashMap<Seg, Vec<u8>> = HashMap::new();
-    for seg in &gfa.0.segments {
-        segments.insert(seg.name.clone(), seg.sequence.clone());
+    for id in 0..gfa.segment_count() as u32 {
+        segments.insert(gfa.name(id).to_vec(), gfa.seq(id).to_vec());
     }
     let seg_len: HashMap<Seg, usize> = segments.iter().map(|(k, v)| (k.clone(), v.len())).collect();
 
     let links: Vec<(Seg, Orientation, Seg, Orientation)> = gfa
-        .0
-        .links
+        .links()
         .iter()
         .map(|l| {
             (
-                l.from_segment.clone(),
-                l.from_orient,
-                l.to_segment.clone(),
-                l.to_orient,
+                gfa.name(l.from()).to_vec(),
+                l.from_orient(),
+                gfa.name(l.to()).to_vec(),
+                l.to_orient(),
             )
         })
         .collect();
@@ -1845,7 +1842,7 @@ pub fn resolve(matches: &clap::ArgMatches) -> Result<()> {
     let triple_lookup = build_triple_lookup(&records);
     let edge_support = build_edge_support(&records);
     let links_index = build_links_index(&links);
-    let cigars: Vec<Vec<u8>> = gfa.0.links.iter().map(|l| l.overlap.clone()).collect();
+    let cigars: Vec<Vec<u8>> = gfa.link_cigars()?.into_iter().map(<[u8]>::to_vec).collect();
     let overlaps = build_overlaps(&links, &cigars)?;
     let depth = compute_depth(
         &records,

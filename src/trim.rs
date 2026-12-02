@@ -1,49 +1,41 @@
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
-use crate::gfa::gfa::GFAtk;
-use crate::gfa::gfa_string;
-use crate::gfa::graph::segments_subgraph;
-use crate::load::{load_gfa, load_gfa_stdin};
-use crate::utils;
-use anyhow::{bail, Result};
+use crate::gfa::graph::two_core;
+use crate::gfa::write::write_subgraph;
+use crate::gfa::Gfa;
+use crate::load::gfa_input;
+use crate::utils::stdout_writer;
+use anyhow::Result;
 
-/// Trim a GFA file of segments which are connected only to one other segment.
+/// Trim a GFA of segments linked to fewer than two other segments,
+/// repeatedly, until none are left (what remains is the graph's 2-core).
+/// Links are counted whichever way round they are written; links of a
+/// segment to itself, and repeated links between the same two segments,
+/// count once or not at all.
 ///
 /// For example:
 /// ```bash
 /// gfatk trim in.gfa > out.gfa
 /// ```
 pub fn trim(matches: &clap::ArgMatches) -> Result<()> {
-    // read in path and parse gfa
-    let gfa_file = matches.get_one::<PathBuf>("GFA");
+    let input = gfa_input(matches.get_one::<PathBuf>("GFA"), "trim")?;
+    let gfa = Gfa::index(&input)?;
 
-    let gfa: GFAtk = match gfa_file {
-        Some(f) => {
-            let ext = f.extension();
-            match ext {
-                Some(e) => {
-                    if e == "gfa" {
-                        GFAtk(load_gfa(f)?)
-                    } else {
-                        bail!("Input is not a GFA.")
-                    }
-                }
-                None => bail!("Could not read file."),
-            }
-        }
-        None => match utils::is_stdin() {
-            true => GFAtk(load_gfa_stdin(std::io::stdin().lock())?),
-            false => bail!("No input from STDIN. Run `gfatk extract -h` for help."),
-        },
-    };
+    let keep = two_core(gfa.segment_count(), gfa.links())?;
 
-    let (graph_indices, gfa_graph) = gfa.into_digraph()?;
+    let mut log = BufWriter::new(std::io::stderr().lock());
+    for (id, _) in keep.iter().enumerate().filter(|(_, &k)| !k) {
+        log.write_all(b"[+]\tRemoved segment ")?;
+        log.write_all(gfa.name(id as u32))?;
+        log.write_all(b" from GFA.\n")?;
+    }
+    log.flush()?;
+    drop(log);
 
-    let trimmed = gfa_graph.trim(graph_indices);
-
-    let subgraph = segments_subgraph(&gfa.0, trimmed);
-
-    println!("{}", gfa_string(&subgraph));
-
+    let mut out = stdout_writer();
+    let dropped = write_subgraph(&gfa, &keep, &mut out)?;
+    out.flush()?;
+    dropped.report();
     Ok(())
 }

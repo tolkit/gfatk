@@ -4,6 +4,84 @@ All notable changes to gfatk are listed here, newest first. Versions follow
 [semantic versioning](https://semver.org/); release binaries are on the
 [GitHub releases page](https://github.com/tolkit/gfatk/releases).
 
+## [Unreleased]
+
+### Changed
+
+- Every command reads its GFA through a new index (`gfa::Gfa`) instead of
+  the `gfa` crate. The file is memory-mapped (STDIN is read into memory)
+  and indexed in place: 16 bytes per segment, 12 per link and about 5 per
+  name in a hash table. Names, sequences and tags are read from the input
+  when a command needs them, never copied. The `gfa`, `petgraph`, `bstr`,
+  `itertools`, `byteorder` and `atty` dependencies are gone (`atty` has
+  an unsoundness advisory, RUSTSEC-2021-0145, and the `gfa` crate brought
+  in the deprecated `memmap` and the `lexical-core` that caused a
+  future-incompatibility warning). The library's `GFAtk`, `GFAdigraph`,
+  `GFAungraph` and `GFAGraphLookups` types are replaced by `gfa::Gfa`
+  and the functions in `gfa::graph` and `gfa::write`.
+- The commands other than `resolve` and `linear` run in time linear in
+  the size of the graph, so they work on pangenome graphs. Several were
+  quadratic or worse: `stats`, `extract-mito`, `extract-chloro`, `extract`
+  and `trim` built each subgraph by checking every segment and link
+  against a list of names; `dot`, `overlap` and `linear` found each
+  segment by scanning every line of the file; `linear -e` copied the whole
+  GFA once per subgraph; `trim` re-examined every segment once per round
+  of trimming; `path --all` rebuilt its table of links once per path; and
+  `overlap` held every overlap's sequence before writing any. On a
+  synthetic pangenome graph of 90,000 segments, on one core, `stats` took
+  114 s and takes 0.3 s, `trim` 117 s and 0.05 s, and `overlap` 651 s and
+  0.09 s. On one of 10 million segments (1.4 GB, 13.3 million links, ten
+  paths of 6.7 million steps), every command takes under 20 s (`stats`
+  8 s, `path --all` 13 s), with an index of about 0.5 GB beside the
+  mapped file. Indexing is fastest when segment names are numbers, as in
+  vg, odgi, PGGB and minigraph-cactus graphs.
+- `extract`, `trim`, `extract-mito` and `extract-chloro` write the
+  input's own lines, unchanged and in file order (with `\n` line endings,
+  whatever the input used). They re-serialised the
+  GFA, which rewrote tags (`ll:f:30.0` became `ll:f:30`) and dropped
+  C lines, and the `gfa` crate dropped W lines (GFA 1.1 walks) on reading.
+  Paths (P) and walks (W) are kept only if all their segments are in the
+  subgraph; a path was kept if any of its segments was, leaving references
+  to segments that aren't there. How many were left out goes to stderr.
+  Comments are dropped.
+- `rename` rewrites only the segment names, on S, L, C, P and W lines,
+  and keeps the file's order. It numbers segments from 0, as it always
+  has (the documentation said 1).
+- `path --all` also writes the sequence of each W line, headed
+  `sample#haplotype#sequence:start-end`.
+- A link's `ec`/`EC` tag is found wherever it is among its tags, not only
+  first (so one that isn't an integer is an error for `linear` and `dot`
+  wherever it is); an overlap CIGAR of `*` counts as no overlap, where
+  `stats`, `path`, `linear` and `overlap` failed on it.
+- A segment whose sequence is `*` is as long as its `LN` tag says (0
+  without one) in `stats`, `dot` and the `extract-mito`/`extract-chloro`
+  size bounds; it counted as 1 base.
+- When `linear`'s best walk is a single segment, its header names it
+  (`path=a+`); it was left empty.
+- `stats` lists each subgraph's segments in file order, and `trim` its
+  removed segments; both were in an arbitrary order.
+- `linear` without `-e`, on a graph of several subgraphs, says what it
+  does: the best path over the whole graph, with every other segment
+  written on its own (it said only the first subgraph was linearised).
+- `resolve` reads its GFA through the same index; its output is unchanged
+  (byte for byte on the 54 graphs of the 0.7.0 comparison).
+
+### Fixed
+
+- `linear -e` headers call a subgraph circular as `stats` does (a cycle
+  of links followed as written); since 0.6.3 they called every subgraph
+  with a link circular.
+- `stats` overflowed (as `i32`) printing the sequence length less
+  overlaps for more than 2.1 Gbp; `overlap` panicked on an overlap longer
+  than its second segment; `path` and `linear` panicked on one longer than
+  the segment it trims.
+- Duplicate segment names, and links to segments no S line defines, are
+  errors that give the line number.
+- Writing to a closed pipe (`gfatk fasta big.gfa | head`) exits quietly
+  instead of panicking.
+- Error messages for a missing input name the right subcommand (several
+  pointed at `gfatk extract -h` or `gfatk path -h`).
+
 ## [0.7.0] - 2026-11-27
 
 ### Changed
@@ -274,6 +352,7 @@ All notable changes to gfatk are listed here, newest first. Versions follow
 
 Versions 0.1.x–0.2.x (2022–2025) predate this changelog; see the git history.
 
+[Unreleased]: https://github.com/tolkit/gfatk/compare/0.7.0...HEAD
 [0.7.0]: https://github.com/tolkit/gfatk/compare/0.6.3...0.7.0
 [0.6.3]: https://github.com/tolkit/gfatk/compare/0.6.2...0.6.3
 [0.6.2]: https://github.com/tolkit/gfatk/compare/0.6.1...0.6.2
