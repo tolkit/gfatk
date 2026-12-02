@@ -78,7 +78,7 @@ pub fn linear(matches: &clap::ArgMatches) -> Result<()> {
             by_subgraph[*slot as usize] = i as u32;
             *slot += 1;
         }
-        // circular as `gfatk stats` has it: a cycle of links followed as written
+        // circular as `gfatk stats` has it: a closed walk on either strand
         let cyclic = on_or_after_cycle(n, links)?;
 
         for c in 0..comps.count() {

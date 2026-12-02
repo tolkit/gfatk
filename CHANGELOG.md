@@ -68,9 +68,13 @@ All notable changes to gfatk are listed here, newest first. Versions follow
 
 ### Fixed
 
-- `linear -e` headers call a subgraph circular as `stats` does (a cycle
-  of links followed as written); since 0.6.3 they called every subgraph
-  with a link circular.
+- `stats` calls a subgraph circular when a closed walk runs through it,
+  reading each link on a consistent strand (`L a + b -` joins a+ to b-,
+  and b+ to a-). It followed links only as written, a -> b, which misses
+  the circles in graphs that write each link once: on the 54 oatk
+  organelle graphs it called 57 of 59 subgraphs not circular, tangled
+  ones with no dead ends among them. `linear -e` headers use the same test;
+  since 0.6.3 they called every subgraph with a link circular.
 - `stats` overflowed (as `i32`) printing the sequence length less
   overlaps for more than 2.1 Gbp; `overlap` panicked on an overlap longer
   than its second segment; `path` and `linear` panicked on one longer than

@@ -190,17 +190,34 @@ pub fn components(n: usize, links: &[Link]) -> Components {
     }
 }
 
-/// For each node, whether it lies on a directed cycle of links followed
-/// as written (from -> to), or downstream of one (Kahn's algorithm: the
-/// nodes never freed of incoming edges). A weakly connected component has
-/// a cycle exactly when one of its nodes is marked.
+/// For each segment, whether it lies on, or downstream of, a closed walk
+/// through the graph: a cycle among oriented segments, where `L a + b -`
+/// joins a+ to b- and, read on the other strand, b+ to a-. A weakly
+/// connected component is circular exactly when one of its segments is
+/// marked. (Kahn's algorithm on the 2n oriented segments: the ones never
+/// freed of incoming edges.)
+///
+/// Following links only as written instead (a -> b) misses most circles
+/// in graphs that write each link once, as oatk's do, and finds false
+/// ones where a link is only written the other way round.
 pub fn on_or_after_cycle(n: usize, links: &[Link]) -> Result<Vec<bool>> {
-    let out = Csr::directed(n, links)?;
-    let mut indegree = vec![0u32; n];
-    for l in links {
-        indegree[l.to() as usize] += 1;
+    let state = |v: u32, o: Orientation| 2 * v + u32::from(o.is_reverse());
+    let out = Csr::build(2 * n, |add| {
+        for l in links {
+            let (from, to) = (
+                state(l.from(), l.from_orient()),
+                state(l.to(), l.to_orient()),
+            );
+            add(from, to);
+            // the same link read on the other strand
+            add(to ^ 1, from ^ 1);
+        }
+    })?;
+    let mut indegree = vec![0u32; 2 * n];
+    for &t in &out.targets {
+        indegree[t as usize] += 1;
     }
-    let mut ready: Vec<u32> = (0..n as u32)
+    let mut ready: Vec<u32> = (0..2 * n as u32)
         .filter(|&v| indegree[v as usize] == 0)
         .collect();
     while let Some(v) = ready.pop() {
@@ -212,7 +229,8 @@ pub fn on_or_after_cycle(n: usize, links: &[Link]) -> Result<Vec<bool>> {
             }
         }
     }
-    Ok(indegree.into_iter().map(|d| d > 0).collect())
+    let (pairs, _) = indegree.as_chunks::<2>();
+    Ok(pairs.iter().map(|&[f, r]| f > 0 || r > 0).collect())
 }
 
 /// The nodes `gfatk trim` keeps: the 2-core, what is left after
@@ -431,13 +449,26 @@ mod tests {
     }
 
     #[test]
-    fn test_cycles_as_written() {
+    fn test_cycles_on_either_strand() {
         // 0 -> 1 -> 2 -> 0 is a cycle and 3 hangs off it; 4 -> 5 isn't
         let links = [link(0, 1), link(1, 2), link(2, 0), link(2, 3), link(4, 5)];
         let marked = on_or_after_cycle(6, &links).unwrap();
         assert_eq!(marked, vec![true, true, true, true, false, false]);
         // a self link is a cycle
         assert_eq!(on_or_after_cycle(1, &[link(0, 0)]).unwrap(), vec![true]);
+        // a circle written as oatk might: a+ -> b+, then a- -> b-, which
+        // is b+ -> a+ on the other strand
+        let circle = [Link::new(0, F, 1, F, 0), Link::new(0, B, 1, B, 0)];
+        assert_eq!(on_or_after_cycle(2, &circle).unwrap(), vec![true, true]);
+        // a+ -> b+ and b- -> a+: a -> b -> a as written, but no walk
+        // closes, as b is entered on + and left on -
+        let hairpin = [Link::new(0, F, 1, F, 0), Link::new(1, B, 0, F, 0)];
+        assert_eq!(on_or_after_cycle(2, &hairpin).unwrap(), vec![false, false]);
+        // a+ -> a- turns back on itself; it isn't a circle either
+        assert_eq!(
+            on_or_after_cycle(1, &[Link::new(0, F, 0, B, 0)]).unwrap(),
+            vec![false]
+        );
     }
 
     #[test]

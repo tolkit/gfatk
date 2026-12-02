@@ -38,7 +38,8 @@ pub struct Stat {
     pub total_sequence_length: usize,
     /// Total overlap of all the links.
     pub total_overlap_length: usize,
-    /// Whether a cycle of links, followed as written, runs through it.
+    /// Whether a closed walk runs through it (on either strand; see
+    /// [`on_or_after_cycle`]).
     pub is_circular: bool,
     /// Segments with links at one end only.
     pub dead_end_count: usize,
@@ -311,7 +312,8 @@ mod tests {
         assert_eq!(s.total_overlap_length, 24);
         assert_eq!(s.cov, 40.0);
         assert_eq!(s.gc, 0.39523807);
-        assert!(s.is_circular);
+        // 14+ -> 15- -> 16+ and the same read back: a line, not a circle
+        assert!(!s.is_circular);
         let names: Vec<_> = stats.names(&gfa, s).collect();
         assert_eq!(names, vec![&b"14"[..], b"15", b"16"]);
     }
