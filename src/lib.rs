@@ -47,6 +47,8 @@
 //! reports its progress on STDERR.
 
 #![warn(missing_docs)]
+// the crate docs link to `resolve`, which is only there with its feature
+#![cfg_attr(not(feature = "resolve"), allow(rustdoc::broken_intra_doc_links))]
 
 pub mod dot;
 pub mod error;
