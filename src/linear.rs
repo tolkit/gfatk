@@ -1,233 +1,252 @@
+//! A linear representation of a GFA, as `gfatk linear` writes it.
+//!
+//! Walks greedily from every segment on both strands, always taking the
+//! link with the highest edge coverage (`ec` tag), and keeps the walk with
+//! the highest cumulative coverage; the segments it misses are written
+//! after it, each on its own. With node coverage, a segment may be walked
+//! through as many times as its `ll` coverage is a multiple of the lowest.
+//!
+//! ```
+//! use gfatk::{linear, Gfa};
+//!
+//! let gfa = Gfa::from_bytes(b"S\ta\tACCTT\tll:f:30\nS\tb\tTCAAGG\tll:f:60\nL\ta\t+\tb\t-\t4M\tec:i:1\n")?;
+//! let result = linear::linearise(&gfa, &linear::Options::default())?;
+//! let mut out = Vec::new();
+//! result.write(&gfa, &mut out)?;
+//! assert_eq!(out, b">gfatk_linear:path=a+,b-:coverage=1\nACCTTGA\n");
+//! # Ok::<(), gfatk::Error>(())
+//! ```
+
 use std::io::Write;
-use std::path::PathBuf;
 
-use crate::gfa::graph::{components, on_or_after_cycle, LocalLink, WalkGraph};
-use crate::gfa::write::write_path_sequence;
-use crate::gfa::{show, tags, Gfa, LinkLookup};
-use crate::load::gfa_input;
-use crate::utils::stdout_writer;
-use anyhow::{bail, Context, Result};
+use crate::error::{Error, ErrorKind, Result};
+use crate::gfa::graph::{cyclic, Components, LocalLink, WalkGraph};
+use crate::gfa::write::path_sequence;
+use crate::gfa::{show, Gfa, LinkLookup, Orientation, SegmentId};
 
-/// Force a linear representation of the GFA.
-///
-/// Walks greedily from every segment on both strands, always taking the
-/// link with the highest edge coverage (`ec` tag), and keeps the walk
-/// with the highest cumulative coverage; the segments it misses are
-/// written after it, each on its own.
-///
-/// If the `-i` option is included, node coverages are taken into account, and paths are created with nodes appearing in the final path the number of times they relatively occur according to coverage information.
-///
-/// For example:
-/// ```bash
-/// # simple
-/// gfatk linear in.gfa > out.fasta
-/// # account for node coverage
-/// gfatk -i linear in.gfa > out.fasta
-/// ```
-pub fn linear(matches: &clap::ArgMatches) -> Result<()> {
-    let include_node_coverage = matches.get_flag("include-node-coverage");
-    let evaluate_subgraphs = matches.get_flag("evaluate-subgraphs");
-    let node_threshold = *matches
-        .get_one::<usize>("node-threshold")
-        .expect("defaulted by clap");
+/// How to linearise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// Let a walk pass through a segment as many times as its `ll`
+    /// coverage, over the lowest, rounded (`-i`).
+    pub node_coverage: bool,
+    /// Linearise each subgraph on its own (`-e`), rather than the graph as
+    /// a whole (where the best walk comes from whichever subgraph holds it).
+    pub per_subgraph: bool,
+    /// Skip subgraphs (or, as a whole, refuse graphs) with more segments.
+    pub node_threshold: usize,
+}
 
-    let input = gfa_input(matches.get_one::<PathBuf>("GFA"), "linear")?;
-    let gfa = Gfa::index(&input)?;
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            node_coverage: false,
+            per_subgraph: false,
+            node_threshold: 10000,
+        }
+    }
+}
+
+/// A walk through the graph and its summed edge coverage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Walk {
+    /// Segments and the strands they are read on.
+    pub steps: Vec<(SegmentId, Orientation)>,
+    /// The sum of the coverage (`ec`) of the links walked.
+    pub coverage: i64,
+}
+
+/// The subgraph a [`Piece`] comes from, with `-e`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Subgraph {
+    /// Its number, counting from 1.
+    pub number: usize,
+    /// Whether a closed walk runs through it.
+    pub is_circular: bool,
+}
+
+/// What became of a subgraph (or of the whole graph, without `-e`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It was walked; the segments the walk missed are written on their own.
+    Walked {
+        /// The best walk.
+        walk: Walk,
+        /// The segments not on it, in file order.
+        others: Vec<SegmentId>,
+    },
+    /// It is a single segment, written as it is.
+    Alone(SegmentId),
+    /// It had more segments than the threshold, and was left out.
+    Skipped {
+        /// How many segments it had.
+        segments: usize,
+    },
+}
+
+/// One subgraph's (or the whole graph's) linear representation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Piece {
+    /// The subgraph, with `-e`.
+    pub subgraph: Option<Subgraph>,
+    /// What became of it.
+    pub outcome: Outcome,
+}
+
+/// The result of [`linearise`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Linear {
+    /// How many subgraphs (weakly connected components) the graph has.
+    pub subgraphs: usize,
+    /// One per subgraph with `-e`; otherwise one for the whole graph.
+    pub pieces: Vec<Piece>,
+}
+
+/// Linearise `gfa`. Without `-e`, a graph with more segments than the
+/// threshold is an error.
+pub fn linearise(gfa: &Gfa, options: &Options) -> Result<Linear> {
     let n = gfa.segment_count();
-    let mut out = stdout_writer();
-
-    // if we have only one node (segment) then all we can do
-    // is print the sequence
-    if n == 1 {
-        eprintln!("[+]\tOnly a single segment detected. Printing sequence and exiting.");
-        write_segment(&gfa, 0, "", &mut out)?;
-        out.flush()?;
-        return Ok(());
-    }
-
     let links = gfa.links();
-    let comps = components(n, links);
-    if comps.count() > 1 {
-        eprintln!(
-            "[-]\tThe input GFA has multiple subgraphs ({}).",
-            comps.count()
-        );
-        if !evaluate_subgraphs {
-            eprintln!("[-]\tYou did not specify the `-e` option, so the graph is linearised as a whole: the best path is taken from whichever subgraph holds it, and every segment off it is written on its own.");
-        }
+    let components = Components::new(gfa);
+    let subgraphs = components.count();
+    // if we have only one node (segment) then all we can do is write it
+    if n == 1 {
+        return Ok(Linear {
+            subgraphs,
+            pieces: vec![Piece {
+                subgraph: None,
+                outcome: Outcome::Alone(SegmentId::new(0)),
+            }],
+        });
     }
-
     let coverages = gfa.link_coverages()?;
-    let lookup = gfa.link_lookup()?;
     let mut local = vec![u32::MAX; n];
+    let mut pieces = Vec::new();
 
-    if evaluate_subgraphs {
-        let (offsets, members) = comps.members();
+    if options.per_subgraph {
         // each subgraph's links, in file order
-        let mut link_offsets = vec![0u32; comps.count() + 1];
+        let mut link_offsets = vec![0u32; subgraphs + 1];
         for l in links {
-            link_offsets[comps.of(l.from()) as usize + 1] += 1;
+            link_offsets[components.of(l.from()) + 1] += 1;
         }
-        for c in 0..comps.count() {
+        for c in 0..subgraphs {
             link_offsets[c + 1] += link_offsets[c];
         }
         let mut fill = link_offsets.clone();
         let mut by_subgraph = vec![0u32; links.len()];
         for (i, l) in links.iter().enumerate() {
-            let slot = &mut fill[comps.of(l.from()) as usize];
+            let slot = &mut fill[components.of(l.from())];
             by_subgraph[*slot as usize] = i as u32;
             *slot += 1;
         }
-        // circular as `gfatk stats` has it: a closed walk on either strand
-        let cyclic = on_or_after_cycle(n, links)?;
-
-        for c in 0..comps.count() {
-            let nodes = &members[offsets[c] as usize..offsets[c + 1] as usize];
-            let subgraph_links =
-                &by_subgraph[link_offsets[c] as usize..link_offsets[c + 1] as usize];
-            let is_circular = nodes.iter().any(|&v| cyclic[v as usize]);
-            let header = format!(" subgraph-{}:is_circular-{}", c + 1, is_circular);
-
-            if nodes.len() == 1 {
-                write_segment(&gfa, nodes[0], &header, &mut out)?;
-            } else if nodes.len() > node_threshold {
-                eprintln!(
-                    "[-]\tDetected {} nodes in a subgraph. Skipping.",
-                    nodes.len()
-                );
+        let circular = cyclic(n, links)?;
+        for (c, nodes) in components.iter().enumerate() {
+            let subgraph = Some(Subgraph {
+                number: c + 1,
+                is_circular: nodes.iter().any(|&v| circular.contains(v)),
+            });
+            let outcome = if nodes.len() == 1 {
+                Outcome::Alone(nodes[0])
+            } else if nodes.len() > options.node_threshold {
+                Outcome::Skipped {
+                    segments: nodes.len(),
+                }
             } else {
-                linear_inner(
-                    &gfa,
-                    &lookup,
+                let ids = &by_subgraph[link_offsets[c] as usize..link_offsets[c + 1] as usize];
+                walk_subgraph(
+                    gfa,
                     nodes,
-                    subgraph_links.iter().map(|&i| i as usize),
+                    ids.iter().map(|&i| i as usize),
                     &coverages,
                     &mut local,
-                    include_node_coverage,
-                    &header,
-                    &mut out,
-                )?;
-            }
+                    options,
+                )?
+            };
+            pieces.push(Piece { subgraph, outcome });
         }
     } else {
-        if n > node_threshold {
-            bail!(
-                "Detected {} nodes in this graph! It may be possible to linearise some subgraphs (if present) with the `-e` flag. Exiting.",
-                n
-            );
+        if n > options.node_threshold {
+            return Err(Error::new(ErrorKind::Invalid, format!(
+                "Detected {n} nodes in this graph! It may be possible to linearise some subgraphs (if present) with the `-e` flag. Exiting."
+            )));
         }
-        let nodes: Vec<u32> = (0..n as u32).collect();
-        linear_inner(
-            &gfa,
-            &lookup,
-            &nodes,
-            0..links.len(),
-            &coverages,
-            &mut local,
-            include_node_coverage,
-            "",
-            &mut out,
-        )?;
+        let nodes: Vec<SegmentId> = gfa.segment_ids().collect();
+        let outcome = walk_subgraph(gfa, &nodes, 0..links.len(), &coverages, &mut local, options)?;
+        pieces.push(Piece {
+            subgraph: None,
+            outcome,
+        });
     }
-    out.flush()?;
-    Ok(())
+    Ok(Linear { subgraphs, pieces })
 }
 
-/// Write one segment as a FASTA record.
-fn write_segment(gfa: &Gfa, id: u32, header_suffix: &str, out: &mut impl Write) -> Result<()> {
-    out.write_all(b">")?;
-    out.write_all(gfa.name(id))?;
-    out.write_all(header_suffix.as_bytes())?;
-    out.write_all(b"\n")?;
-    out.write_all(gfa.seq(id))?;
-    out.write_all(b"\n")?;
-    Ok(())
-}
-
-/// Linearise the (sub)graph of `nodes` (in file order) and the links
-/// numbered `link_ids` among them. `local` is scratch space, one slot per
-/// segment, left as it was found.
-#[allow(clippy::too_many_arguments)]
-fn linear_inner(
+/// Walk the (sub)graph of `nodes` (in file order) and the links numbered
+/// `link_ids` among them. `local` is scratch space, one slot per segment,
+/// left as it was found.
+fn walk_subgraph(
     gfa: &Gfa,
-    lookup: &LinkLookup,
-    nodes: &[u32],
+    nodes: &[SegmentId],
     link_ids: impl Iterator<Item = usize>,
     coverages: &[Option<i64>],
     local: &mut [u32],
-    include_node_coverage: bool,
-    subgraph_index_header: &str,
-    out: &mut impl Write,
-) -> Result<()> {
+    options: &Options,
+) -> Result<Outcome> {
     for (i, &v) in nodes.iter().enumerate() {
-        local[v as usize] = i as u32;
+        local[v.index()] = i as u32;
     }
     let links = gfa.links();
     let written: Vec<LocalLink> = link_ids
         .map(|i| {
             let l = &links[i];
             (
-                local[l.from() as usize],
+                local[l.from().index()],
                 l.from_orient(),
-                local[l.to() as usize],
+                local[l.to().index()],
                 l.to_orient(),
                 coverages[i],
             )
         })
         .collect();
     for &v in nodes {
-        local[v as usize] = u32::MAX;
+        local[v.index()] = u32::MAX;
     }
 
-    // don't evaluate the coverage if we don't care about it
-    let budget = if include_node_coverage {
+    let budget = if options.node_coverage {
         relative_coverage(gfa, nodes)?
     } else {
         vec![1; nodes.len()]
     };
-
     let graph = WalkGraph::new(nodes.len(), &written)?;
     let (path, coverage) = graph
         .best_walk(&budget)
-        .context("There was no highest coverage path.")?;
-    eprintln!("[+]\tHighest cumulative coverage path = {}", coverage);
+        .ok_or_else(|| Error::invalid("There was no highest coverage path."))?;
 
-    let chosen = path
-        .iter()
-        .map(|&(v, o)| format!("{}{}", show(gfa.name(nodes[v as usize])), o))
-        .collect::<Vec<_>>()
-        .join(",");
-    eprintln!("[+]\tChosen path through graph: {}", chosen);
-
-    writeln!(
-        out,
-        ">gfatk_linear:path={}:coverage={}{}",
-        chosen, coverage, subgraph_index_header
-    )?;
-    let steps = path.iter().map(|&(v, o)| Ok((nodes[v as usize], o)));
-    write_path_sequence(gfa, lookup, steps, out)?;
-
-    // then every segment not on the path, on its own
     let mut on_path = vec![false; nodes.len()];
     for &(v, _) in &path {
         on_path[v as usize] = true;
     }
-    for (i, &v) in nodes.iter().enumerate() {
-        if !on_path[i] {
-            write_segment(gfa, v, subgraph_index_header, out)?;
-        }
-    }
-    Ok(())
+    Ok(Outcome::Walked {
+        walk: Walk {
+            steps: path.iter().map(|&(v, o)| (nodes[v as usize], o)).collect(),
+            coverage,
+        },
+        others: nodes
+            .iter()
+            .zip(&on_path)
+            .filter(|(_, &on)| !on)
+            .map(|(&v, _)| v)
+            .collect(),
+    })
 }
 
 /// How many times the walk may pass through each node: its `ll` coverage
 /// over the lowest in the (sub)graph, rounded, and at least 1. Nodes
 /// without an `ll` tag get 1.
-fn relative_coverage(gfa: &Gfa, nodes: &[u32]) -> Result<Vec<u32>> {
+fn relative_coverage(gfa: &Gfa, nodes: &[SegmentId]) -> Result<Vec<u32>> {
     let mut coverage: Vec<Option<f32>> = Vec::with_capacity(nodes.len());
     for &v in nodes {
         let mut ll = None;
-        for tag in tags(gfa.segment_tags(v)) {
+        for tag in gfa.segment(v).tags() {
             if &tag.name == b"ll" {
                 ll = Some(tag.as_f32()?);
             }
@@ -235,14 +254,14 @@ fn relative_coverage(gfa: &Gfa, nodes: &[u32]) -> Result<Vec<u32>> {
         coverage.push(ll);
     }
     if coverage.iter().flatten().any(|c| c.is_nan()) {
-        bail!("A segment's ll coverage is NaN.");
+        return Err(Error::invalid("A segment's ll coverage is NaN."));
     }
     let lowest = coverage
         .iter()
         .flatten()
         .copied()
         .reduce(f32::min)
-        .context("No coverage information found in this GFA.")?;
+        .ok_or_else(|| Error::invalid("No coverage information found in this GFA."))?;
     Ok(coverage
         .into_iter()
         .map(|c| match c {
@@ -250,4 +269,70 @@ fn relative_coverage(gfa: &Gfa, nodes: &[u32]) -> Result<Vec<u32>> {
             None => 1,
         })
         .collect())
+}
+
+impl Walk {
+    /// The walk as text: `a+,b-,...`.
+    pub fn path_string(&self, gfa: &Gfa) -> String {
+        self.steps
+            .iter()
+            .map(|&(v, o)| format!("{}{o}", show(gfa.name(v))))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+impl Piece {
+    /// What follows each FASTA header: ` subgraph-<n>:is_circular-<bool>`
+    /// with `-e`, or nothing.
+    pub fn header_suffix(&self) -> String {
+        match self.subgraph {
+            Some(s) => format!(" subgraph-{}:is_circular-{}", s.number, s.is_circular),
+            None => String::new(),
+        }
+    }
+
+    /// Write this piece as FASTA: the walk's sequence, headed
+    /// `gfatk_linear:path=...:coverage=...`, then each other segment on
+    /// its own (nothing, if it was skipped).
+    pub fn write(&self, gfa: &Gfa, lookup: &LinkLookup, out: &mut impl Write) -> Result<()> {
+        let suffix = self.header_suffix();
+        let segment = |out: &mut dyn Write, v: SegmentId| -> Result<()> {
+            out.write_all(b">")?;
+            out.write_all(gfa.name(v))?;
+            out.write_all(suffix.as_bytes())?;
+            out.write_all(b"\n")?;
+            out.write_all(gfa.seq(v))?;
+            out.write_all(b"\n")?;
+            Ok(())
+        };
+        match &self.outcome {
+            Outcome::Walked { walk, others } => {
+                writeln!(
+                    out,
+                    ">gfatk_linear:path={}:coverage={}{suffix}",
+                    walk.path_string(gfa),
+                    walk.coverage
+                )?;
+                path_sequence(gfa, lookup, walk.steps.iter().copied().map(Ok), out)?;
+                for &v in others {
+                    segment(out, v)?;
+                }
+            }
+            Outcome::Alone(v) => segment(out, *v)?,
+            Outcome::Skipped { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+impl Linear {
+    /// Write every piece as FASTA.
+    pub fn write(&self, gfa: &Gfa, out: &mut impl Write) -> Result<()> {
+        let lookup = gfa.link_lookup()?;
+        for piece in &self.pieces {
+            piece.write(gfa, &lookup, out)?;
+        }
+        Ok(())
+    }
 }

@@ -8,8 +8,8 @@
 //! it comes from real sequenced molecules rather than an assumption about
 //! coverage.
 
+use crate::error::{Error, ErrorKind, Result};
 use crate::gfa::Orientation;
-use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -79,10 +79,15 @@ pub fn parse_gaf_path(path_str: &str) -> Vec<(Vec<u8>, Orientation)> {
 pub fn parse_gaf_line(line: &str, min_mapq: u32, min_identity: f64) -> Result<Option<GafRecord>> {
     let fields: Vec<&str> = line.trim_end().split('\t').collect();
     if fields.len() < 12 {
-        bail!("Malformed GAF line, fewer than 12 columns: {line}");
+        return Err(Error::new(
+            ErrorKind::Parse,
+            format!("Malformed GAF line, fewer than 12 columns: {line}"),
+        ));
     }
 
-    let mapq: u32 = fields[11].parse().context("GAF mapq not an integer")?;
+    let mapq: u32 = fields[11]
+        .parse()
+        .map_err(|_| Error::new(ErrorKind::Parse, "GAF mapq not an integer"))?;
 
     let mut identity = None;
     for tag in &fields[12..] {
@@ -101,8 +106,12 @@ pub fn parse_gaf_line(line: &str, min_mapq: u32, min_identity: f64) -> Result<Op
         return Ok(None);
     }
 
-    let path_start: usize = fields[7].parse().context("GAF path start not an integer")?;
-    let path_end: usize = fields[8].parse().context("GAF path end not an integer")?;
+    let path_start: usize = fields[7]
+        .parse()
+        .map_err(|_| Error::new(ErrorKind::Parse, "GAF path start not an integer"))?;
+    let path_end: usize = fields[8]
+        .parse()
+        .map_err(|_| Error::new(ErrorKind::Parse, "GAF path end not an integer"))?;
 
     Ok(Some(GafRecord {
         path,
@@ -150,7 +159,7 @@ pub fn read_gaf_evidence<P: AsRef<Path>>(
     min_read_aligned: f64,
 ) -> Result<GafEvidence> {
     let file = File::open(path.as_ref())
-        .with_context(|| format!("Failed to open GAF file: {:?}", path.as_ref()))?;
+        .map_err(|e| Error::io(e, format!("Failed to open GAF file: {:?}", path.as_ref())))?;
     let reader = BufReader::new(file);
 
     let mut evidence = GafEvidence::default();

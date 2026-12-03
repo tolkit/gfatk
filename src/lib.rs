@@ -1,45 +1,73 @@
-//! `gfatk` is a tool for Graphical Fragment Assembly (GFA) manipulation.
+//! `gfatk` reads, analyses and writes GFA (Graphical Fragment Assembly)
+//! files: assembly and pangenome graphs. It began as a command line tool
+//! for de-tangling and linearising plant mitochondrial genomes; this is
+//! the library underneath it.
 //!
-//! It was designed for de-tangling and linearising plant mitochondrial
-//! genomes on the command line, and reads GFAs of any size: the input is
-//! memory-mapped and indexed in place by [`gfa::Gfa`] (a few tens of bytes
-//! per segment and link, with nothing copied), and the commands other than
-//! `resolve` and `linear` run in time linear in the size of the graph, so
-//! they work on pangenome graphs with tens of millions of segments.
+//! The core is [`Gfa`], a read-only index of a GFA held in memory. A file
+//! is memory-mapped and indexed in place, on several threads for large
+//! inputs: 16 bytes per segment and 12 per link, with names, sequences
+//! and tags read from the file when asked for, never copied. A
+//! 10-million-segment pangenome graph indexes in a few seconds in about
+//! 0.5 GB beside the mapped file. On top of it:
 //!
-//! The core functionality of `gfatk` resides in the [`gfatk::gfa`](./gfa/index.html)
-//! module. The other modules are entry points for the command line application.
+//! - [`graph`]: components, circularity, trimming, neighbourhoods, all
+//!   linear in the size of the graph;
+//! - [`gfa::write`]: subgraphs written line for line from the input, and
+//!   the sequences paths spell;
+//! - one module per `gfatk` command: [`stats`], [`linear`], [`extract`],
+//!   [`trim`], [`path`], [`rename`], [`overlap`], [`dot`], [`fasta`], and
+//!   with the `resolve` feature (on by default), [`resolve`];
+//! - [`gaf`]: reading GAF read alignments.
+//!
+//! ```
+//! use gfatk::{graph, stats::Stats, Gfa, Orientation};
+//!
+//! // two segments joined into a circle
+//! let gfa = Gfa::from_bytes(b"H\tVN:Z:1.0\n\
+//! S\t1\tACGTACGT\tll:f:20\n\
+//! S\t2\tTTGCA\tll:f:40\n\
+//! L\t1\t+\t2\t+\t0M\n\
+//! L\t2\t+\t1\t+\t0M\n")?;
+//!
+//! for segment in gfa.segments() {
+//!     println!("{} is {} bp", String::from_utf8_lossy(segment.name()), segment.len());
+//! }
+//! let link = &gfa.links()[0];
+//! assert_eq!((gfa.name(link.from()), link.to_orient()), (&b"1"[..], Orientation::Forward));
+//!
+//! let components = graph::Components::new(&gfa);
+//! assert_eq!(components.count(), 1);
+//! let stats = Stats::new(&gfa)?;
+//! assert!(stats.stats[0].is_circular);
+//! # Ok::<(), gfatk::Error>(())
+//! ```
+//!
+//! Errors are [`Error`]s, which carry the GFA line they concern where
+//! there is one. Nothing in the library prints, except [`resolve`], which
+//! reports its progress on STDERR.
 
-/// Make a DOT language representation of a GFA.
+#![warn(missing_docs)]
+
 pub mod dot;
-/// Extract a subgraph from a GFA.
+pub mod error;
 pub mod extract;
-/// Extract the putative plastid subgraph in a GFA.
-pub mod extract_chloro;
-/// Extract the putative mitochondrial subgraph in a GFA.
-pub mod extract_mito;
-/// Print all the sequences in a GFA to fasta format.
 pub mod fasta;
-/// Parsing of GAF (Graph Alignment Format) read-path records.
 pub mod gaf;
-/// The GFA index, graph algorithms over it, and output.
 pub mod gfa;
-/// Coerce a GFA into a fasta, finding the longest path through the graph.
 pub mod linear;
-/// Getting a GFA into memory, from a file or STDIN.
 pub mod load;
-/// Generate overlapping sequences between segments in a GFA.
 pub mod overlap;
-/// Extract a fasta given a path.
 pub mod path;
-/// Rename a GFA's segments to their order in the file, counting from 0.
 pub mod rename;
-/// Resolve a repeat-rich assembly graph into a circular genome using
-/// PacBio HiFi read-path (GAF) evidence.
+#[cfg(feature = "resolve")]
 pub mod resolve;
-/// Generate statistics about the input GFA file.
 pub mod stats;
-/// Utility to trim a GFA of isolated nodes.
 pub mod trim;
-/// Utility functions used throughout.
 pub mod utils;
+
+pub use error::{Error, ErrorKind, Result};
+pub use gfa::graph;
+pub use gfa::{
+    Gfa, Link, LinkLookup, Orientation, PathKind, PathLine, Segment, SegmentId, SegmentSet,
+};
+pub use load::Input;

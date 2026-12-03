@@ -4,6 +4,47 @@ All notable changes to gfatk are listed here, newest first. Versions follow
 [semantic versioning](https://semver.org/); release binaries are on the
 [GitHub releases page](https://github.com/tolkit/gfatk/releases).
 
+## [Unreleased]
+
+gfatk is now a library as well as a command line tool. The command line
+is unchanged: on the 67 graphs of the 0.8.0 comparison, every command
+writes the same output, and `resolve` is byte for byte the same on the 54
+organelle graphs. Library users should expect everything to have changed.
+
+### Added
+
+- `Gfa` owns or borrows its bytes: `Gfa::open` (memory-mapped),
+  `Gfa::read`, `Gfa::from_vec`, `Gfa::from_bytes`. Segments are numbered
+  by `SegmentId`. `segments()` and `segment(id)` give each segment's name,
+  sequence, length and tags; `links()` the links; `paths()` the P and W
+  lines, with their steps; `link_lookup()` finds links by their ends or
+  lists a segment's links.
+- The graph algorithms take a `&Gfa`: `graph::Components`,
+  `graph::on_or_after_cycle`, `graph::two_core`, `graph::neighbourhood`.
+  Sets of segments are `SegmentSet`s.
+- Each command is a function that returns data or writes to any
+  `io::Write`: `stats::Stats` (with `OrganelleBounds` for the organelle
+  extractors), `linear::linearise`, `extract::extract`, `trim::trim`,
+  `path::write_path` and `write_all_paths`, `rename::write_renamed`,
+  `overlap::write_overlaps`, `dot::write_dot`, `fasta::write_fasta`, and
+  `resolve::resolve` with `resolve::Options`. Nothing in the library
+  prints, except `resolve`, which reports its progress on stderr.
+- Errors are `gfatk::Error`s, with a kind and the GFA line they concern.
+- Features: `cli` (the binary, with clap) and `resolve` (with the good_lp
+  solver), both on by default. Without them the library depends only on
+  `hashbrown`, `memchr` and `memmap2`. The minimum Rust is 1.88.
+
+### Changed
+
+- GFAs of 64 MB or more are indexed on several threads (as many as are
+  available, up to 8; `Gfa::with_threads` chooses), with the same result.
+  On the 10-million-segment synthetic pangenome graph, indexing takes 1.2 s
+  on 8 threads against 4 s on one; with names that aren't numbers, 3.7 s
+  against 10 s.
+- `overlap` no longer writes a line per link to stderr.
+- The API documentation is on docs.rs. The copy in `docs/` (from 0.2.3,
+  served as tolkit.github.io/gfatk) is gone.
+
 ## [0.8.0] - 2026-12-03
 
 ### Changed
@@ -365,6 +406,7 @@ All notable changes to gfatk are listed here, newest first. Versions follow
 
 Versions 0.1.x–0.2.x (2022–2025) predate this changelog; see the git history.
 
+[Unreleased]: https://github.com/tolkit/gfatk/compare/0.8.0...HEAD
 [0.8.0]: https://github.com/tolkit/gfatk/compare/0.7.0...0.8.0
 [0.7.0]: https://github.com/tolkit/gfatk/compare/0.6.3...0.7.0
 [0.6.3]: https://github.com/tolkit/gfatk/compare/0.6.2...0.6.3

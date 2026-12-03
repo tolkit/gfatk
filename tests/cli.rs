@@ -1,3 +1,4 @@
+#![cfg(feature = "cli")]
 // Command line tests for `gfatk`
 // run with `cargo test --release`
 

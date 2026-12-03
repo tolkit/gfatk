@@ -1,32 +1,36 @@
+//! Renaming a GFA's segments to numbers.
+
 use std::io::Write;
-use std::path::PathBuf;
 
-use crate::gfa::write::{path_steps, walk_steps};
-use crate::gfa::{fields, lines, Gfa};
-use crate::load::gfa_input;
-use crate::utils::{stdout_writer, write_decimal};
-use anyhow::{Context, Result};
+use crate::error::{Error, Result};
+use crate::gfa::{fields, lines, path_steps, walk_steps, Gfa};
+use crate::utils::write_decimal;
 
-/// Rename a GFA's segments to their order in the file, counting from 0,
-/// everywhere they appear: S, L, C, P and W lines. Everything else on
-/// those lines, and H lines, is written as it was. Comments and lines of
-/// other types are left out.
+/// Write `gfa` with each segment renamed to its number (its place in the
+/// file, counting from 0) everywhere it appears: S, L, C, P and W lines.
+/// Everything else on those lines, and H lines, is written as it was.
+/// Comments and lines of other types are left out; returns how many of
+/// the latter there were.
 ///
-/// For example:
-/// ```bash
-/// gfatk rename in.gfa > out.gfa
 /// ```
-pub fn rename_gfa(matches: &clap::ArgMatches) -> Result<()> {
-    let input = gfa_input(matches.get_one::<PathBuf>("GFA"), "rename")?;
-    let gfa = Gfa::index(&input)?;
+/// use gfatk::{rename::write_renamed, Gfa};
+///
+/// let gfa = Gfa::from_bytes(b"S\tx\tAC\nS\ty\tGT\nL\tx\t+\ty\t-\t0M\nP\tp\tx+,y-\t*\n")?;
+/// let mut out = Vec::new();
+/// write_renamed(&gfa, &mut out)?;
+/// assert_eq!(out, b"S\t0\tAC\nS\t1\tGT\nL\t0\t+\t1\t-\t0M\nP\tp\t0+,1-\t*\n");
+/// # Ok::<(), gfatk::Error>(())
+/// ```
+pub fn write_renamed(gfa: &Gfa, out: &mut impl Write) -> Result<usize> {
     let links = gfa.links();
-    let mut out = stdout_writer();
-    let (mut segment, mut link, mut other) = (0u32, 0usize, 0usize);
+    let (mut segment, mut link, mut other) = (0u64, 0usize, 0usize);
+    let id_of = |name: &[u8], line: usize| -> Result<u64> {
+        Ok(gfa.id_or_err(name).map_err(|e| e.at_line(line))?.index() as u64)
+    };
 
     for line in lines(gfa.bytes()) {
-        let context = || format!("Line {}", line.number);
-        let missing =
-            |what: &str, field: &str| format!("Line {}: {what} without its {field}", line.number);
+        let number = line.number;
+        let missing = |what: &str| Error::parse(number, what.to_string());
         let b = line.bytes;
         match b {
             [b'H', b'\t', ..] | [b'H'] => {
@@ -38,7 +42,7 @@ pub fn rename_gfa(matches: &clap::ArgMatches) -> Result<()> {
                 let mut f = fields(b);
                 f.nth(1);
                 out.write_all(b"S\t")?;
-                write_decimal(&mut out, u64::from(segment))?;
+                write_decimal(out, segment)?;
                 out.write_all(b"\t")?;
                 out.write_all(f.remainder())?;
                 out.write_all(b"\n")?;
@@ -49,76 +53,68 @@ pub fn rename_gfa(matches: &clap::ArgMatches) -> Result<()> {
                 let l = links[link];
                 link += 1;
                 out.write_all(b"L\t")?;
-                write_decimal(&mut out, u64::from(l.from()))?;
+                write_decimal(out, l.from().index() as u64)?;
                 out.write_all(&[b'\t', l.from_orient().as_byte(), b'\t'])?;
-                write_decimal(&mut out, u64::from(l.to()))?;
+                write_decimal(out, l.to().index() as u64)?;
                 out.write_all(&[b'\t', l.to_orient().as_byte()])?;
-                write_rest(&mut out, fields(b).skip(5))?;
+                write_rest(out, fields(b).skip(5))?;
             }
             [b'C', b'\t', ..] => {
                 // `C <container> <orient> <contained> <orient> <rest>`
                 let f: Vec<&[u8]> = fields(b).collect();
-                let container = f.get(1).with_context(|| missing("a C line", "container"))?;
+                let container = f
+                    .get(1)
+                    .ok_or_else(|| missing("a C line without its container"))?;
                 let contained = f
                     .get(3)
-                    .with_context(|| missing("a C line", "contained segment"))?;
-                let container = gfa.id_or_err(container).with_context(context)?;
-                let contained = gfa.id_or_err(contained).with_context(context)?;
+                    .ok_or_else(|| missing("a C line without its contained segment"))?;
                 out.write_all(b"C\t")?;
-                write!(out, "{container}\t")?;
+                write_decimal(out, id_of(container, number)?)?;
+                out.write_all(b"\t")?;
                 out.write_all(f[2])?;
-                write!(out, "\t{contained}")?;
-                write_rest(&mut out, f.into_iter().skip(4))?;
+                out.write_all(b"\t")?;
+                write_decimal(out, id_of(contained, number)?)?;
+                write_rest(out, f.into_iter().skip(4))?;
             }
             [b'P', b'\t', ..] => {
                 // `P <name> <steps> <rest>`
                 let f: Vec<&[u8]> = fields(b).collect();
                 let list = f
                     .get(2)
-                    .with_context(|| missing("a P line", "segment list"))?;
+                    .ok_or_else(|| missing("a P line without its segment list"))?;
                 out.write_all(b"P\t")?;
                 out.write_all(f[1])?;
                 out.write_all(b"\t")?;
                 for (i, step) in path_steps(list).enumerate() {
-                    let (name, o) = step.with_context(context)?;
+                    let (name, o) = step.map_err(|e| e.at_line(number))?;
                     if i > 0 {
                         out.write_all(b",")?;
                     }
-                    write_decimal(
-                        &mut out,
-                        u64::from(gfa.id_or_err(name).with_context(context)?),
-                    )?;
+                    write_decimal(out, id_of(name, number)?)?;
                     out.write_all(&[o.as_byte()])?;
                 }
-                write_rest(&mut out, f.into_iter().skip(3))?;
+                write_rest(out, f.into_iter().skip(3))?;
             }
             [b'W', b'\t', ..] => {
                 // `W <sample> <hap> <seq id> <start> <end> <walk> <rest>`
                 let f: Vec<&[u8]> = fields(b).collect();
                 let walk = f
                     .get(6)
-                    .with_context(|| missing("a W line", "walk (7th field)"))?;
+                    .ok_or_else(|| missing("a W line without its walk (7th field)"))?;
                 out.write_all(&f[..6].join(&b'\t'))?;
                 out.write_all(b"\t")?;
                 for step in walk_steps(walk) {
-                    let (name, o) = step.with_context(context)?;
+                    let (name, o) = step.map_err(|e| e.at_line(number))?;
                     out.write_all(if o.is_reverse() { b"<" } else { b">" })?;
-                    write_decimal(
-                        &mut out,
-                        u64::from(gfa.id_or_err(name).with_context(context)?),
-                    )?;
+                    write_decimal(out, id_of(name, number)?)?;
                 }
-                write_rest(&mut out, f.into_iter().skip(7))?;
+                write_rest(out, f.into_iter().skip(7))?;
             }
             [] | [b'#', ..] => {}
             _ => other += 1,
         }
     }
-    out.flush()?;
-    if other > 0 {
-        eprintln!("[-]\tLeft out {other} line(s) of a type gfatk doesn't read.");
-    }
-    Ok(())
+    Ok(other)
 }
 
 /// Write the remaining fields, each after a tab, then end the line.

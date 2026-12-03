@@ -2,26 +2,39 @@
 name = "gfatk"
 version = "0.8.0"
 edition = "2021"
+rust-version = "1.88"
 
 description = """
-gfatk is a command line tool for manipulating small to medium sized
-GFA files, and specifically for output from the genome assembler MBG.
+A fast, zero-copy reader for GFA assembly and pangenome graphs, and a toolkit
+built on it: statistics, subgraphs, path sequences, linearisation, and
+read-guided resolution of plant organelle graphs. A library and a command line tool.
 """
 
-documentation = "https://github.com/tolkit/gfatk"
-homepage = "https://github.com/tolkit/gfatk"
+documentation = "https://docs.rs/gfatk"
 repository = "https://github.com/tolkit/gfatk"
-keywords = ["gfa", "gfatk", "assembly", "genome"]
-categories = ["command-line-utilities"]
+keywords = ["gfa", "pangenome", "assembly", "genome", "graph"]
+categories = ["command-line-utilities", "science", "parser-implementations"]
 license = "MIT"
 
 [dependencies]
-anyhow = "1.0"
-clap = { version = "4.2.1", features = ["cargo"] }
-good_lp = { version = "1.15.3", default-features = false, features = ["microlp"] }
+anyhow = { version = "1.0", optional = true }
+clap = { version = "4.2.1", features = ["cargo"], optional = true }
+good_lp = { version = "1.15.3", default-features = false, features = ["microlp"], optional = true }
 hashbrown = "0.15"
 memchr = "2.7"
 memmap2 = "0.9"
+
+[features]
+default = ["cli", "resolve"]
+# the `gfatk` binary
+cli = ["dep:clap", "dep:anyhow", "resolve"]
+# `gfatk resolve` and the `resolve` module, with their integer-program solver
+resolve = ["dep:good_lp", "dep:anyhow"]
+
+[[bin]]
+name = "gfatk"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [dev-dependencies]
 assert_cmd = "2.0.4"

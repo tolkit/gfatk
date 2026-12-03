@@ -5,11 +5,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{crate_version, value_parser, Arg, ArgAction, Command};
-use gfatk::{
-    dot, extract, extract_chloro, extract_mito, fasta, linear, overlap, path, rename, resolve,
-    stats::{self, GenomeType},
-    trim,
-};
+
+mod cli;
+use cli::Organelle;
 
 fn main() {
     if let Err(e) = run() {
@@ -356,42 +354,18 @@ fn run() -> Result<()> {
         .get_matches();
 
     match matches.subcommand() {
-        Some(("overlap", matches)) => {
-            overlap::overlap(matches)?;
-        }
-        Some(("extract", matches)) => {
-            extract::extract(matches)?;
-        }
-        Some(("linear", matches)) => {
-            linear::linear(matches)?;
-        }
-        Some(("fasta", matches)) => {
-            fasta::fasta(matches)?;
-        }
-        Some(("stats", matches)) => {
-            stats::stats(matches, GenomeType::None)?;
-        }
-        Some(("extract-mito", matches)) => {
-            extract_mito::extract_mito(matches, GenomeType::Mitochondria)?;
-        }
-        Some(("extract-chloro", matches)) => {
-            extract_chloro::extract_chloro(matches, GenomeType::Chloroplast)?;
-        }
-        Some(("dot", matches)) => {
-            dot::dot(matches)?;
-        }
-        Some(("trim", matches)) => {
-            trim::trim(matches)?;
-        }
-        Some(("path", matches)) => {
-            path::path(matches)?;
-        }
-        Some(("rename", matches)) => {
-            rename::rename_gfa(matches)?;
-        }
-        Some(("resolve", matches)) => {
-            resolve::resolve(matches)?;
-        }
+        Some(("overlap", matches)) => cli::overlap(matches)?,
+        Some(("extract", matches)) => cli::extract(matches)?,
+        Some(("linear", matches)) => cli::linear(matches)?,
+        Some(("fasta", matches)) => cli::fasta(matches)?,
+        Some(("stats", matches)) => cli::stats(matches, None)?,
+        Some(("extract-mito", matches)) => cli::stats(matches, Some(Organelle::Mitochondrion))?,
+        Some(("extract-chloro", matches)) => cli::stats(matches, Some(Organelle::Plastid))?,
+        Some(("dot", matches)) => cli::dot(matches)?,
+        Some(("trim", matches)) => cli::trim(matches)?,
+        Some(("path", matches)) => cli::path(matches)?,
+        Some(("rename", matches)) => cli::rename(matches)?,
+        Some(("resolve", matches)) => cli::resolve(matches)?,
         _ => {
             eprintln!("Subcommand invalid, run with '--help' for subcommand options. Exiting.");
             std::process::exit(1);

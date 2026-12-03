@@ -36,12 +36,11 @@ use good_lp::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 use crate::gaf::{read_gaf_evidence, GafRecord};
 use crate::gfa::Gfa;
-use crate::load::{map_file, stdin_input};
 use crate::utils;
 
 type Seg = Vec<u8>;
@@ -1479,11 +1478,13 @@ fn state_str(s: &State) -> String {
     format!("{}{}", String::from_utf8_lossy(&s.0), orient_char(s.1))
 }
 
-fn write_fasta_record(header: &str, seq: &[u8]) {
-    println!(">{header}");
+fn write_fasta_record(out: &mut dyn Write, header: &str, seq: &[u8]) -> std::io::Result<()> {
+    writeln!(out, ">{header}")?;
     for chunk in seq.chunks(70) {
-        println!("{}", String::from_utf8_lossy(chunk));
+        out.write_all(chunk)?;
+        out.write_all(b"\n")?;
     }
+    Ok(())
 }
 
 /// The overlap, in bases, a GFA link's CIGAR declares between its two
@@ -1492,7 +1493,7 @@ fn link_overlap(cigar: &[u8]) -> Result<usize> {
     if cigar == b"*" {
         return Ok(0);
     }
-    utils::parse_cigar(cigar)
+    Ok(utils::parse_cigar(cigar)?)
 }
 
 /// Overlap length for every traversal the GFA's links license: each link
@@ -1778,37 +1779,77 @@ fn find_main_detour(
     best
 }
 
-/// The main entry point for `gfatk resolve`.
-pub fn resolve(matches: &clap::ArgMatches) -> Result<()> {
-    let gfa_file = matches.get_one::<PathBuf>("GFA");
-    let gaf_file = matches
-        .get_one::<PathBuf>("gaf")
-        .context("`--gaf` is required for `gfatk resolve`")?;
-    let gff_file = matches.get_one::<PathBuf>("gff");
-    let bed_file = matches.get_one::<PathBuf>("bed");
-    let min_mapq = *matches
-        .get_one::<u32>("min-mapq")
-        .expect("defaulted by clap");
-    let min_identity = *matches
-        .get_one::<f64>("min-identity")
-        .expect("defaulted by clap");
-    let min_read_aligned = *matches
-        .get_one::<f64>("min-read-aligned")
-        .expect("defaulted by clap");
-    let time_limit = *matches
-        .get_one::<f64>("time-limit")
-        .expect("defaulted by clap");
-    let no_bubble_fasta = matches.get_flag("no-bubble-fasta");
+/// How to resolve a graph: the read evidence and annotation to use, and
+/// the settings `gfatk resolve`'s options give.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// A GAF of long reads aligned to the graph (e.g. from GraphAligner).
+    pub gaf: PathBuf,
+    /// A GFF gene annotation, to weight gene-bearing segments.
+    pub gff: Option<PathBuf>,
+    /// An oatk-style BED gene annotation, used the same way (combined with
+    /// the GFF if both are given).
+    pub bed: Option<PathBuf>,
+    /// Minimum GAF mapping quality to keep a read (default 1).
+    pub min_mapq: u32,
+    /// Minimum alignment identity (`id:f:` tag) to keep a read (default 0.90).
+    pub min_identity: f64,
+    /// Minimum fraction of a read its alignments must cover, together, for
+    /// the read to count towards depth (default 0.90).
+    pub min_read_aligned: f64,
+    /// Solver time budget in seconds per attempt (default 45).
+    pub time_limit: f64,
+    /// Write bubble-arm sequences to the FASTA (default true).
+    pub bubble_fasta: bool,
+    /// What each circuit's FASTA header starts with, `<name>_circuit<N>`
+    /// (default `gfatk_resolve`; the command line uses the GFA file's name
+    /// without its extension).
+    pub name: Option<String>,
+}
 
-    let input = match gfa_file {
-        Some(f) => map_file(f)?,
-        None => stdin_input("resolve")?,
-    };
-    let gfa = Gfa::index(&input)?;
+impl Options {
+    /// The defaults, with reads from `gaf`.
+    pub fn new(gaf: impl Into<PathBuf>) -> Self {
+        Options {
+            gaf: gaf.into(),
+            gff: None,
+            bed: None,
+            min_mapq: 1,
+            min_identity: 0.90,
+            min_read_aligned: 0.90,
+            time_limit: 45.0,
+            bubble_fasta: true,
+            name: None,
+        }
+    }
+}
+
+impl From<anyhow::Error> for crate::Error {
+    fn from(e: anyhow::Error) -> Self {
+        crate::Error::new(crate::ErrorKind::Resolve, format!("{e:#}"))
+    }
+}
+
+/// Resolve `gfa` into circuits using the read evidence in `options.gaf`,
+/// writing the circuits, bubble arms and unresolved segments to `out` as
+/// FASTA. Progress and diagnostics go to STDERR.
+pub fn resolve(gfa: &Gfa, options: &Options, out: &mut dyn Write) -> crate::Result<()> {
+    resolve_inner(gfa, options, out).map_err(crate::Error::from)
+}
+
+fn resolve_inner(gfa: &Gfa, options: &Options, out: &mut dyn Write) -> Result<()> {
+    let gaf_file = &options.gaf;
+    let gff_file = options.gff.as_ref();
+    let bed_file = options.bed.as_ref();
+    let min_mapq = options.min_mapq;
+    let min_identity = options.min_identity;
+    let min_read_aligned = options.min_read_aligned;
+    let time_limit = options.time_limit;
+    let no_bubble_fasta = !options.bubble_fasta;
 
     let mut segments: HashMap<Seg, Vec<u8>> = HashMap::new();
-    for id in 0..gfa.segment_count() as u32 {
-        segments.insert(gfa.name(id).to_vec(), gfa.seq(id).to_vec());
+    for segment in gfa.segments() {
+        segments.insert(segment.name().to_vec(), segment.sequence().to_vec());
     }
     let seg_len: HashMap<Seg, usize> = segments.iter().map(|(k, v)| (k.clone(), v.len())).collect();
 
@@ -2044,9 +2085,9 @@ pub fn resolve(matches: &clap::ArgMatches) -> Result<()> {
                 shown.join("; ")
             );
         }
-        let species_tag = gfa_file
-            .and_then(|p| p.file_stem())
-            .map(|s| s.to_string_lossy().to_string())
+        let species_tag = options
+            .name
+            .clone()
             .unwrap_or_else(|| "gfatk_resolve".to_string());
         let unspanned_at = if unspanned.is_empty() {
             "none".to_string()
@@ -2068,7 +2109,7 @@ pub fn resolve(matches: &clap::ArgMatches) -> Result<()> {
             unspanned.len(),
             path_str
         );
-        write_fasta_record(&header, &seq);
+        write_fasta_record(out, &header, &seq)?;
     }
 
     if circuits.len() > 1 {
@@ -2172,7 +2213,7 @@ pub fn resolve(matches: &clap::ArgMatches) -> Result<()> {
                     orient_char(b.orientation),
                     diff_header
                 );
-                write_fasta_record(&header, seq);
+                write_fasta_record(out, &header, seq)?;
             }
         }
     }
@@ -2197,7 +2238,7 @@ pub fn resolve(matches: &clap::ArgMatches) -> Result<()> {
                 String::from_utf8_lossy(seg),
                 seq.len()
             );
-            write_fasta_record(&header, seq);
+            write_fasta_record(out, &header, seq)?;
         }
     }
 

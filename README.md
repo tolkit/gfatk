@@ -99,15 +99,37 @@ These are not all the options for each subcommand. Run:
 
 Many of these commands can be chained in a pipeline, e.g. `gfatk extract-chloro in.gfa | gfatk linear > out.fa`.
 
-## Examples and docs
+## As a library
 
-A couple of more detailed examples can be seen in the `examples` directory, where there is a `README.md` file. To view the auto-generated documentation of the binary itself, including details of all underlying functions, see:
+gfatk is also a Rust library: its GFA reader, the graph algorithms, and each command as a function that returns data or writes to any `io::Write`. Without its default features (`cli` and `resolve`) it depends only on `hashbrown`, `memchr` and `memmap2`.
 
-<p align="center">
-    <b>
-        <a href="https://tolkit.github.io/gfatk/">API documentation</a>
-    </b>
-</p>
+```toml
+[dependencies]
+gfatk = { version = "0.9", default-features = false }
+```
+
+```rust
+use gfatk::{graph, stats::Stats, Gfa};
+
+let gfa = Gfa::open("graph.gfa")?;        // memory-mapped, indexed in place
+for segment in gfa.segments() {
+    println!("{} {}", String::from_utf8_lossy(segment.name()), segment.len());
+}
+for path in gfa.paths() {                  // P and W lines
+    let path = path?;
+    let steps = path.steps().count();
+    println!("{}: {steps} steps", path.name());
+}
+let components = graph::Components::new(&gfa);
+let circular = graph::on_or_after_cycle(&gfa)?;
+let stats = Stats::new(&gfa)?;
+```
+
+The API documentation is on [docs.rs](https://docs.rs/gfatk).
+
+## Examples
+
+A couple of more detailed examples can be seen in the `examples` directory, where there is a `README.md` file.
 
 ## Requirements and testing
 

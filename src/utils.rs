@@ -1,10 +1,7 @@
-use anyhow::{bail, Context, Result};
-use std::io::{BufWriter, IsTerminal, StdoutLock, Write};
+//! Sequence helpers: reverse complements, GC content, CIGAR overlaps.
 
-/// A large buffer in front of STDOUT. Remember to flush it.
-pub fn stdout_writer() -> BufWriter<StdoutLock<'static>> {
-    BufWriter::with_capacity(1 << 20, std::io::stdout().lock())
-}
+use crate::error::{Error, Result};
+use std::io::Write;
 
 /// Write a number in decimal, without the formatting machinery.
 pub fn write_decimal(out: &mut impl Write, mut value: u64) -> std::io::Result<()> {
@@ -27,26 +24,21 @@ pub fn format_usize_to_kb(num: usize) -> String {
     format!("{:.2}Kb", div)
 }
 
-/// Check if there is anything coming from STDIN.
-pub fn is_stdin() -> bool {
-    !std::io::stdin().is_terminal()
-}
-
-/// Parse a CIGAR string slice into an overlap length.
+/// Parse a CIGAR string slice into an overlap length: `<n>M` only.
 pub fn parse_cigar(cigar: &[u8]) -> Result<usize> {
-    // check it ends with an M
-    if !cigar.ends_with(b"M") {
-        bail!(
-            "CIGAR string did not end with M: {}",
-            std::str::from_utf8(cigar).with_context(|| format!("Malformed UTF8: {:?}", cigar))?
-        );
-    }
-    let digits = &cigar[..cigar.len() - 1];
-    let string_rep =
-        std::str::from_utf8(digits).with_context(|| format!("Malformed UTF8: {:?}", digits))?;
-    string_rep
-        .parse::<usize>()
-        .with_context(|| format!("{} could not be parsed to <usize>", string_rep))
+    let text = String::from_utf8_lossy(cigar);
+    let digits = cigar
+        .strip_suffix(b"M")
+        .ok_or_else(|| Error::invalid(format!("CIGAR string did not end with M: {text}")))?;
+    std::str::from_utf8(digits)
+        .ok()
+        .and_then(|d| d.parse::<usize>().ok())
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "{} could not be parsed to <usize>",
+                String::from_utf8_lossy(digits)
+            ))
+        })
 }
 
 /// Each base's complement: A/C/G/T and N either case, anything else to N.
