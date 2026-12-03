@@ -4,7 +4,7 @@ All notable changes to gfatk are listed here, newest first. Versions follow
 [semantic versioning](https://semver.org/); release binaries are on the
 [GitHub releases page](https://github.com/tolkit/gfatk/releases).
 
-## [Unreleased]
+## [0.9.0] (Euclinia) - 2026-12-03
 
 gfatk is now a library as well as a command line tool. The command line
 is unchanged: on the 67 graphs of the 0.8.0 comparison, every command
@@ -406,7 +406,7 @@ organelle graphs. Library users should expect everything to have changed.
 
 Versions 0.1.x–0.2.x (2022–2025) predate this changelog; see the git history.
 
-[Unreleased]: https://github.com/tolkit/gfatk/compare/0.8.0...HEAD
+[0.9.0]: https://github.com/tolkit/gfatk/compare/0.8.0...0.9.0
 [0.8.0]: https://github.com/tolkit/gfatk/compare/0.7.0...0.8.0
 [0.7.0]: https://github.com/tolkit/gfatk/compare/0.6.3...0.7.0
 [0.6.3]: https://github.com/tolkit/gfatk/compare/0.6.2...0.6.3
